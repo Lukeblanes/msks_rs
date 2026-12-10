@@ -145,6 +145,10 @@ fn unix_socket_lifecycle() {
     assert!(out.contains("running"), "{out}");
     let (_, out, _) = run(&["ls"]);
     assert!(out.contains("w1") && out.contains("running"), "{out}");
+    let (ok, _, err) = run(&["forward", "nope", "22"]);
+    assert!(!ok && err.contains("4404"), "{err}");
+    let (ok, _, err) = run(&["forward", "w1", "22"]);
+    assert!(!ok && err.contains("4501"), "{err}");
     let (_, out, _) = run(&["stop", "w1"]);
     assert!(out.contains("stopped"), "{out}");
     let (_, out, _) = run(&["reset", "w1"]);

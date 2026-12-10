@@ -2,6 +2,7 @@
 //! Original © Chris McDonough, MIT.
 
 mod client;
+mod forward;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -23,6 +24,15 @@ struct Cli {
 enum Cmd {
     /// Daemon health.
     Health,
+    /// Pipe stdin/stdout to a guest TCP port (ssh ProxyCommand), or with
+    /// `--listen` serve a local port that forwards each connection.
+    Forward {
+        workspace: String,
+        port: u16,
+        /// Local `[ADDR:]PORT` to listen on instead of using stdio.
+        #[arg(long)]
+        listen: Option<String>,
+    },
     /// Stream the daemon's event frames, one JSON line each.
     Events {
         /// Stop after this many frames.
@@ -267,8 +277,17 @@ async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
+    if let Cmd::Forward {
+        workspace,
+        port,
+        listen,
+    } = &cli.cmd
+    {
+        let path = ws(workspace, &format!("/forward/{port}"));
+        return forward::run(c, path, listen.clone()).await;
+    }
     let out = match cli.cmd {
-        Cmd::Events { .. } => unreachable!(),
+        Cmd::Events { .. } | Cmd::Forward { .. } => unreachable!(),
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,
         Cmd::Create {
             name,
