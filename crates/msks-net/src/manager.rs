@@ -99,6 +99,8 @@ pub struct NetManager {
     live: Mutex<HashMap<String, Live>>,
     base: tokio::sync::Mutex<bool>,
     consent: Mutex<Option<Arc<dyn ConsentPort>>>,
+    /// The `ip_forward` sysctl; a file in tests, so they do not depend on the host.
+    ip_forward: PathBuf,
 }
 
 fn parse_upstream(s: &str) -> Option<SocketAddrV4> {
@@ -110,12 +112,21 @@ fn parse_upstream(s: &str) -> Option<SocketAddrV4> {
 
 impl NetManager {
     pub fn new(settings: NetSettings, state_dir: PathBuf) -> Arc<Self> {
+        Self::with_ip_forward(settings, state_dir, "/proc/sys/net/ipv4/ip_forward".into())
+    }
+
+    fn with_ip_forward(
+        settings: NetSettings,
+        state_dir: PathBuf,
+        ip_forward: PathBuf,
+    ) -> Arc<Self> {
         Arc::new(Self {
             settings,
             state_dir,
             live: Default::default(),
             base: tokio::sync::Mutex::new(false),
             consent: Mutex::new(None),
+            ip_forward,
         })
     }
 
@@ -151,7 +162,7 @@ impl NetManager {
         if *done {
             return Ok(());
         }
-        let fwd = std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+        let fwd = std::fs::read_to_string(&self.ip_forward).unwrap_or_default();
         if fwd.trim() == "0" {
             return Err(MicrovmError::failed(
                 "egress needs net.ipv4.ip_forward=1: set the sysctl net.ipv4.ip_forward and restart msksd",
@@ -666,7 +677,9 @@ mod tests {
             dns_upstream: Some("127.0.0.1:9".into()),
             ..Default::default()
         };
-        let m = NetManager::new(s, d.path().join("state"));
+        let fwd = d.path().join("ip_forward");
+        std::fs::write(&fwd, "1\n").unwrap();
+        let m = NetManager::with_ip_forward(s, d.path().join("state"), fwd);
         // Binding to a device and port 67 needs root; without it we still
         // see the tap and table steps before the bind error.
         let r = m.attach("abc").await;
