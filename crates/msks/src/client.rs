@@ -177,6 +177,87 @@ impl Client {
         .await)
     }
 
+    /// GET `path` and stream the body into `out`; returns the bytes written.
+    pub async fn download<W>(&self, path: &str, out: &mut W) -> Result<u64>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        let (io, host) = self.connect().await?;
+        let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut rb = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", host);
+        if let Some(t) = &self.token {
+            rb = rb.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = send.send_request(rb.body(Full::new(Bytes::new()))?).await?;
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        if status >= 400 {
+            let b = body.collect().await?.to_bytes();
+            let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            bail!("{status}: {}", v["detail"].as_str().unwrap_or("no detail"));
+        }
+        let mut n = 0u64;
+        while let Some(frame) = body.frame().await {
+            if let Ok(d) = frame?.into_data() {
+                out.write_all(&d).await?;
+                n += d.len() as u64;
+            }
+        }
+        out.flush().await?;
+        Ok(n)
+    }
+
+    /// PUT a file of `len` bytes as the request body (streamed, never held in
+    /// memory); returns (status, JSON body).
+    pub async fn upload(
+        &self,
+        path: &str,
+        file: tokio::fs::File,
+        len: u64,
+    ) -> Result<(u16, Value)> {
+        use futures_util::stream;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use tokio::io::AsyncReadExt;
+        let (io, host) = self.connect().await?;
+        let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut rb = Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header("host", host)
+            .header("content-type", "application/octet-stream")
+            .header("content-length", len);
+        if let Some(t) = &self.token {
+            rb = rb.header("authorization", format!("Bearer {t}"));
+        }
+        let chunks = stream::unfold(file, |mut f| async move {
+            let mut buf = vec![0u8; 256 * 1024];
+            match f.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(Frame::data(Bytes::from(buf))), f))
+                }
+                Err(e) => Some((Err(e), f)),
+            }
+        });
+        let resp = send.send_request(rb.body(StreamBody::new(chunks))?).await?;
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await?.to_bytes();
+        let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Ok((status, v))
+    }
+
     async fn exchange<S>(
         &self,
         io: S,

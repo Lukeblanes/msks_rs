@@ -544,13 +544,10 @@ fn images_rename_and_errors() {
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
     let exp = dir.join("home-export.img");
-    let code = curl(&[
-        "-o",
-        exp.to_str().unwrap(),
-        "http://x/api/v1/workspaces/cl1/home",
-    ]);
-    assert_eq!(code, "200");
+    let (ok, _, err) = run(&["home", "export", "cl1", "-o", exp.to_str().unwrap()]);
+    assert!(ok, "{err}");
     assert_eq!(std::fs::metadata(&exp).unwrap().len(), 2048 * 1024 * 1024);
+    assert!(!dir.join("home-export.img.part").exists());
     let junk = dir.join("junk");
     std::fs::write(&junk, vec![7u8; 3 * 1024 * 1024]).unwrap();
     let code = curl(&[
@@ -561,14 +558,12 @@ fn images_rename_and_errors() {
         "http://x/api/v1/workspaces/cl1/home",
     ]);
     assert_eq!(code, "400", "a non-ext4 body is refused");
-    let code = curl(&[
-        "-X",
-        "PUT",
-        "-T",
-        exp.to_str().unwrap(),
-        "http://x/api/v1/workspaces/cl1/home",
-    ]);
-    assert_eq!(code, "200", "the exported volume imports back");
+    let (ok, _, err) = run(&["home", "import", "cl1", junk.to_str().unwrap()]);
+    assert!(!ok && err.contains("400"), "{err}");
+    let (ok, out, err) = run(&["home", "import", "cl1", exp.to_str().unwrap()]);
+    assert!(ok, "the exported volume imports back: {err}");
+    assert!(out.contains("{"), "{out}");
+    let _ = std::fs::remove_file(&exp);
 
     // Storage report answers.
     let (ok, out, err) = run(&["storage"]);

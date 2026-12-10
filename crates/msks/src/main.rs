@@ -22,6 +22,18 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum VolCmd {
+    /// Write the volume to FILE (default: stdout).
+    Export {
+        workspace: String,
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+    /// Replace the volume with FILE (the workspace must be stopped).
+    Import { workspace: String, file: String },
+}
+
+#[derive(Subcommand)]
 enum ProxyCmd {
     /// Add a proxy: `-L [bind:]port:host:hostport` (daemon port into the
     /// guest) or `-R port:host:hostport` (guest-side gateway port to a
@@ -92,6 +104,12 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Export or import the persistent home volume (an ext4 image).
+    #[command(subcommand)]
+    Home(VolCmd),
+    /// Export or import the persistent root overlay (a qcow2 image).
+    #[command(subcommand)]
+    Root(VolCmd),
     /// Attach to the workspace's serial console (Ctrl-] then q to leave).
     Console {
         workspace: String,
@@ -267,6 +285,51 @@ async fn call(c: &Client, m: Method, path: &str, body: Option<Value>) -> Result<
     Ok(v)
 }
 
+async fn volume(c: &Client, kind: &str, vc: &VolCmd) -> Result<()> {
+    let with_owner = |w: &str| {
+        let p = format!("/api/v1/workspaces/{w}/{kind}");
+        match OWNER.get() {
+            Some(o) => format!("{p}?owner={o}"),
+            None => p,
+        }
+    };
+    match vc {
+        VolCmd::Export { workspace, output } => {
+            let path = with_owner(workspace);
+            let n = match output {
+                Some(f) => {
+                    let part = format!("{f}.part");
+                    let mut out = tokio::fs::File::create(&part).await?;
+                    let r = c.download(&path, &mut out).await;
+                    drop(out);
+                    match r {
+                        Ok(n) => {
+                            tokio::fs::rename(&part, f).await?;
+                            n
+                        }
+                        Err(e) => {
+                            let _ = tokio::fs::remove_file(&part).await;
+                            return Err(e);
+                        }
+                    }
+                }
+                None => c.download(&path, &mut tokio::io::stdout()).await?,
+            };
+            eprintln!("exported {n} bytes");
+        }
+        VolCmd::Import { workspace, file } => {
+            let f = tokio::fs::File::open(file).await?;
+            let len = f.metadata().await?.len();
+            let (status, v) = c.upload(&with_owner(workspace), f, len).await?;
+            if status >= 400 {
+                bail!("{status}: {}", v["detail"].as_str().unwrap_or("no detail"));
+            }
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+    }
+    Ok(())
+}
+
 fn expand_home(p: &str) -> String {
     match (p.strip_prefix('~'), std::env::var("HOME")) {
         (Some(rest), Ok(h)) if rest.is_empty() || rest.starts_with('/') => format!("{h}{rest}"),
@@ -375,6 +438,14 @@ async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
+    if let Cmd::Home(vc) | Cmd::Root(vc) = &cli.cmd {
+        let kind = if matches!(cli.cmd, Cmd::Home(_)) {
+            "home"
+        } else {
+            "root"
+        };
+        return volume(&c, kind, vc).await;
+    }
     if let Cmd::Ssh { workspace, args } = &cli.cmd {
         let row = call(&c, Method::GET, &ws(workspace, "/ssh-key"), None).await?;
         let id = ssh::Identity::from_row(&row)?;
@@ -408,6 +479,8 @@ async fn run(cli: Cli) -> Result<()> {
         | Cmd::Proxy(_)
         | Cmd::Forward { .. }
         | Cmd::Ssh { .. }
+        | Cmd::Home(_)
+        | Cmd::Root(_)
         | Cmd::Rsync { .. }
         | Cmd::Console { .. } => {
             unreachable!()
