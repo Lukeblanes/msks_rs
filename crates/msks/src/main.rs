@@ -6,6 +6,8 @@ mod egress;
 mod forward;
 #[cfg(feature = "gui")]
 mod gui;
+#[cfg(feature = "gui")]
+mod guiterm;
 mod secret;
 mod ssh;
 mod tui;

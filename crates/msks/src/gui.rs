@@ -4,6 +4,8 @@
 //! decider and shows held requests above the tabs. The Secrets tab mints,
 //! renews, revokes and unlocks placeholders (the key is the CLI's
 //! `MSKSC_IDENTITY_FILE`; its passphrase, if any, is asked in the window).
+//! The Terminal tab runs `msks ssh` on the picked workspace in an embedded
+//! terminal (`crate::guiterm`); keys go to it while the tab is open.
 //! The Images tab lists the catalog (default marker, hash prefix, import
 //! time), sets the default, removes an image after a confirmation and
 //! imports an archive by a path the daemon can read.
@@ -15,6 +17,7 @@
 //! once per session, and one re-run when the daemon comes back.
 
 use crate::client::Client;
+use crate::guiterm::{self, TermEv};
 use crate::secret::{Opened, open_pending, unlock_body};
 use crate::tui::{TABS, rows_from_json};
 use futures_util::StreamExt;
@@ -34,6 +37,9 @@ pub struct Held {
     host: String,
     port: u64,
 }
+
+/// The Terminal tab, after the TUI's four.
+const TERM_TAB: usize = 4;
 
 /// The passphrase prompt's input, focused when it appears.
 const PASS_ID: &str = "unlock-passphrase";
@@ -107,6 +113,17 @@ pub enum Msg {
     ImportImage,
     /// An import ended (its own message: it clears the in-flight flag).
     Imported(Result<String, String>),
+    /// Terminal tab: open `msks ssh` on the picked workspace, close it, its
+    /// events, a key press (with its text), a paste (Ctrl+Shift+V).
+    OpenTerm,
+    CloseTerm,
+    Term(TermEv),
+    TermKey(
+        iced::keyboard::Key,
+        iced::keyboard::Modifiers,
+        Option<String>,
+    ),
+    TermPasted(Option<String>),
     /// An unlock ended; `true` when it was the automatic one.
     Unlocked(bool, UnlockEnd),
 }
@@ -421,6 +438,8 @@ pub struct Gui {
     import_path: String,
     /// An import is out (one at a time; a big archive takes a while).
     importing: bool,
+    /// The terminal and the workspace its shell is on.
+    term: Option<(String, guiterm::Session)>,
 }
 
 /// An `/events` frame as a decider message, if it is one.
@@ -486,6 +505,7 @@ fn path_for(tab: usize, ws_id: Option<&str>) -> Option<String> {
         0 => "/api/v1/workspaces".into(),
         1 => "/api/v1/secrets".into(),
         2 => "/api/v1/images".into(),
+        TERM_TAB => return None,
         _ => format!("/api/v1/workspaces/{}/egress", ws_id?),
     })
 }
@@ -539,6 +559,7 @@ impl Gui {
             confirm_remove_image: false,
             import_path: String::new(),
             importing: false,
+            term: None,
         };
         let t = Task::batch([g.refresh(), g.start_unlock(true, None)]);
         (g, t)
@@ -880,6 +901,73 @@ impl Gui {
                 self.status = r.unwrap_or_else(|e| e);
                 self.refresh()
             }
+            Msg::OpenTerm => {
+                let Some(ws) = self.ws.clone() else {
+                    return Task::none();
+                };
+                // This same binary's `msks ssh`, as the Python GUI runs its
+                // own; MSKSC_URL and the token come along in the env.
+                let exe = match std::env::current_exe() {
+                    Ok(e) => e.to_string_lossy().into_owned(),
+                    Err(e) => {
+                        self.status = format!("terminal: {e}");
+                        return Task::none();
+                    }
+                };
+                let argv = [exe, "ssh".into(), ws.clone()];
+                match guiterm::Session::spawn(&argv, 80, 24) {
+                    Ok((s, rx)) => {
+                        self.term = Some((ws.clone(), s));
+                        self.status = format!("shell on {ws}");
+                        self.status_err = false;
+                        Task::run(rx, Msg::Term)
+                    }
+                    Err(e) => {
+                        self.status = format!("terminal: {e}");
+                        Task::none()
+                    }
+                }
+            }
+            Msg::CloseTerm => {
+                // Dropping the session hangs up on the child.
+                if let Some((ws, _)) = self.term.take() {
+                    self.status = format!("closed the shell on {ws}");
+                    self.status_err = false;
+                }
+                Task::none()
+            }
+            Msg::Term(ev) => {
+                if let Some((ws, s)) = &mut self.term {
+                    let ended = ev == TermEv::Exit && !s.exited;
+                    s.on_event(ev);
+                    if ended {
+                        self.status = format!("the shell on {ws} ended");
+                        self.status_err = false;
+                    }
+                }
+                Task::none()
+            }
+            Msg::TermKey(key, mods, text) => {
+                let Some((_, s)) = self.term.as_ref().filter(|_| self.tab == TERM_TAB) else {
+                    return Task::none();
+                };
+                let paste = mods.control()
+                    && mods.shift()
+                    && matches!(&key, iced::keyboard::Key::Character(c) if c.eq_ignore_ascii_case("v"));
+                if paste {
+                    return iced::clipboard::read().map(Msg::TermPasted);
+                }
+                if let Some(b) = guiterm::key_bytes(&key, mods, text.as_deref(), s.app_cursor()) {
+                    s.write(b);
+                }
+                Task::none()
+            }
+            Msg::TermPasted(t) => {
+                if let (Some(t), Some((_, s))) = (t, &self.term) {
+                    s.write(guiterm::paste_bytes(&t, s.bracketed_paste()));
+                }
+                Task::none()
+            }
             Msg::Unlock => {
                 if self.pass_for.is_some() {
                     return Task::none();
@@ -942,17 +1030,18 @@ impl Gui {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
-        let tabs = TABS
-            .iter()
-            .enumerate()
-            .fold(row![].spacing(6), |r, (i, n)| {
-                let label = if i == self.tab {
-                    format!("[{n}]")
-                } else {
-                    n.to_string()
-                };
-                r.push(button(text(label)).on_press(Msg::Tab(i)))
-            });
+        let tabs =
+            TABS.iter()
+                .chain(&["Terminal"])
+                .enumerate()
+                .fold(row![].spacing(6), |r, (i, n)| {
+                    let label = if i == self.tab {
+                        format!("[{n}]")
+                    } else {
+                        n.to_string()
+                    };
+                    r.push(button(text(label)).on_press(Msg::Tab(i)))
+                });
         let mut held = Column::new().spacing(4);
         for h in &self.held {
             let r = VERDICTS.iter().fold(
@@ -1105,7 +1194,11 @@ impl Gui {
             .push_maybe(prompt)
             .push_maybe((!self.held.is_empty()).then_some(held))
             .push(tabs)
-            .push(scrollable(list).height(iced::Length::Fill))
+            .push(if self.tab == TERM_TAB {
+                self.terminal()
+            } else {
+                scrollable(list).height(iced::Length::Fill).into()
+            })
             .push(actions)
             .push_maybe((self.tab == 1).then_some(secrets))
             .push(text(&self.status))
@@ -1114,15 +1207,66 @@ impl Gui {
             .into()
     }
 
+    /// The Terminal tab: the open shell, or the way to open one.
+    fn terminal(&self) -> Element<'_, Msg> {
+        match &self.term {
+            Some((ws, s)) => {
+                let head = if s.title.is_empty() {
+                    format!("msks ssh {ws}")
+                } else {
+                    format!("{ws}: {}", s.title)
+                };
+                Column::new()
+                    .push(
+                        row![text(head), button("Close").on_press(Msg::CloseTerm)]
+                            .spacing(8)
+                            .align_y(iced::Alignment::Center),
+                    )
+                    .push(s.view())
+                    .spacing(6)
+                    .height(iced::Length::Fill)
+                    .into()
+            }
+            None => {
+                let what = match &self.ws {
+                    Some(w) => format!("Open a shell on workspace {w} (msks ssh)."),
+                    None => "Pick a workspace on the Workspaces tab first.".into(),
+                };
+                Column::new()
+                    .push(text(what))
+                    .push(
+                        button("Open shell")
+                            .on_press_maybe(self.ws.is_some().then_some(Msg::OpenTerm)),
+                    )
+                    .spacing(8)
+                    .height(iced::Length::Fill)
+                    .into()
+            }
+        }
+    }
+
     fn subscription(&self) -> Subscription<Msg> {
         let tick = iced::time::every(Duration::from_secs(3)).map(|_| Msg::Tick);
-        match &self.ws {
-            Some(ws) => Subscription::batch([
-                tick,
-                Subscription::run_with_id(ws.clone(), decider(self.c.clone(), ws.clone())),
-            ]),
-            None => tick,
+        let mut subs = vec![tick];
+        if let Some(ws) = &self.ws {
+            subs.push(Subscription::run_with_id(
+                ws.clone(),
+                decider(self.c.clone(), ws.clone()),
+            ));
         }
+        // Keys go to the shell while its tab is open.
+        if self.tab == TERM_TAB && self.term.is_some() {
+            subs.push(iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key,
+                    modifiers,
+                    text,
+                    ..
+                }) => Some(Msg::TermKey(key, modifiers, text.map(|t| t.to_string()))),
+                _ => None,
+            }));
+        }
+        Subscription::batch(subs)
     }
 }
 
