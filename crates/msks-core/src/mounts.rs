@@ -461,6 +461,45 @@ pub fn check_host_share(roots: &[String], host: &str) -> Res<std::path::PathBuf>
     Ok(real)
 }
 
+/// A row's mounts split into the attachable and the skipped.
+#[derive(Debug, Clone, Default)]
+pub struct MountPlan {
+    pub attach: Vec<MountSpec>,
+    pub issues: Vec<MountIssue>,
+}
+
+/// Re-run the host gates on every read and start. A workspace owned by
+/// another uid than the daemon's skips every mount: that lane needs the
+/// `virtiofsd-as` helper, which is not built yet.
+pub fn plan_mounts(
+    roots: &[String],
+    mounts: &[MountSpec],
+    owner_uid: u32,
+    daemon_uid: u32,
+) -> MountPlan {
+    let mut plan = MountPlan::default();
+    for m in mounts {
+        let verdict = if owner_uid != daemon_uid {
+            Err(format!(
+                "the workspace is owned by uid {owner_uid}, not the daemon's uid \
+                 {daemon_uid}; shares for another owner need the virtiofsd-as helper, \
+                 which this daemon does not provide"
+            ))
+        } else {
+            check_host_share(roots, &m.host).map(|_| ())
+        };
+        match verdict {
+            Ok(()) => plan.attach.push(m.clone()),
+            Err(detail) => plan.issues.push(MountIssue {
+                kind: "skipped".into(),
+                mount: m.clone(),
+                detail,
+            }),
+        }
+    }
+    plan
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +616,24 @@ mod tests {
         assert!(one.contains("install -d -m 0755 '/mnt/a'"));
         assert!(one.contains("What=hs-"));
         assert!(one.contains("${u##*/}"));
+    }
+
+    #[test]
+    fn plan_splits_attachable_from_skipped() {
+        let dir = std::env::temp_dir().join(format!("msks-plan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ok")).unwrap();
+        let roots = vec![dir.to_string_lossy().into_owned()];
+        let good = m(dir.join("ok").to_str().unwrap(), "/mnt/ok", "rw");
+        let bad = m("/nonexistent-msks-dir", "/mnt/bad", "ro");
+        let plan = plan_mounts(&roots, &[good.clone(), bad.clone()], 1000, 1000);
+        assert_eq!(plan.attach, vec![good.clone()]);
+        assert_eq!(plan.issues.len(), 1);
+        assert_eq!(plan.issues[0].event(), "mount.skipped");
+        assert_eq!(plan.issues[0].row()["guest"], "/mnt/bad");
+        let other = plan_mounts(&roots, &[good], 5000, 1000);
+        assert!(other.attach.is_empty());
+        assert!(other.issues[0].detail.contains("virtiofsd-as"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

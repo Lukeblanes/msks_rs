@@ -61,6 +61,12 @@ pub struct VmSpec {
     /// The host's zone name captured at create.
     #[serde(default)]
     pub timezone: Option<String>,
+    /// The mounts this start attaches (already gated).
+    #[serde(default)]
+    pub mounts: Vec<crate::mounts::MountSpec>,
+    /// The row's seed epoch, read before any bump.
+    #[serde(default)]
+    pub seed_epoch: u64,
 }
 
 fn d_cpus() -> u32 {
@@ -94,6 +100,8 @@ impl VmSpec {
             ssh_pubkey: None,
             login_user: None,
             timezone: None,
+            mounts: Vec::new(),
+            seed_epoch: 0,
         }
     }
 }

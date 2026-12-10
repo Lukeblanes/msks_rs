@@ -59,6 +59,9 @@ pub struct VmmSettings {
     pub nested: bool,
     pub virtiofsd: String,
     pub virtiofsd_as: String,
+    /// Host trees a workspace may share (`MSKSD_MOUNT_HOST_ROOTS`, a
+    /// JSON list). Empty: no mounts.
+    pub mount_host_roots: Vec<String>,
     pub state_dir: PathBuf,
     pub socket_wait_timeout_s: f64,
     pub request_timeout_s: f64,
@@ -89,6 +92,7 @@ impl Default for VmmSettings {
             nested: false,
             virtiofsd: "virtiofsd".into(),
             virtiofsd_as: "virtiofsd-as".into(),
+            mount_host_roots: Vec::new(),
             state_dir: default_state_dir(),
             socket_wait_timeout_s: 10.0,
             request_timeout_s: 5.0,
@@ -121,6 +125,14 @@ impl VmmSettings {
             nested: get_bool(env, "MSKSD_NESTED", d.nested)?,
             virtiofsd: resolve_virtiofsd(&get(env, "MSKSD_VIRTIOFSD", &d.virtiofsd)),
             virtiofsd_as: get(env, "MSKSD_VIRTIOFSD_AS", &d.virtiofsd_as),
+            mount_host_roots: match env.get("MSKSD_MOUNT_HOST_ROOTS") {
+                Some(v) if !v.trim().is_empty() => {
+                    serde_json::from_str::<Vec<String>>(v).map_err(|e| {
+                        format!("MSKSD_MOUNT_HOST_ROOTS must be a JSON list of paths: {e}")
+                    })?
+                }
+                _ => Vec::new(),
+            },
             state_dir,
             socket_wait_timeout_s: get_f64(
                 env,
@@ -278,6 +290,21 @@ mod tests {
         assert_eq!(s.root_mib, 20480);
         assert_eq!(s.state_dir, PathBuf::from("/s"));
         assert!(!s.nested);
+    }
+
+    #[test]
+    fn mount_roots_are_a_json_list() {
+        let s = VmmSettings::from_env(&env(&[("MSKSD_MOUNT_HOST_ROOTS", "[\"/srv\",\"/data\"]")]))
+            .unwrap();
+        assert_eq!(s.mount_host_roots, vec!["/srv", "/data"]);
+        assert!(
+            VmmSettings::from_env(&env(&[]))
+                .unwrap()
+                .mount_host_roots
+                .is_empty()
+        );
+        let e = VmmSettings::from_env(&env(&[("MSKSD_MOUNT_HOST_ROOTS", "/srv")])).unwrap_err();
+        assert!(e.contains("MSKSD_MOUNT_HOST_ROOTS"));
     }
 
     #[test]
