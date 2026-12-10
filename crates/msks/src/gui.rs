@@ -4,6 +4,9 @@
 //! decider and shows held requests above the tabs. The Secrets tab mints,
 //! renews, revokes and unlocks placeholders (the key is the CLI's
 //! `MSKSC_IDENTITY_FILE`; its passphrase, if any, is asked in the window).
+//! The window also unlocks by itself at start, like the Python GUI: quiet
+//! when nothing is locked or no key is set, the passphrase asked at most
+//! once per session, and one re-run when the daemon comes back.
 
 use crate::client::Client;
 use crate::secret::{Opened, open_pending, unlock_body};
@@ -81,13 +84,34 @@ pub enum Msg {
     Revoke,
     RevokeConfirmed,
     RevokeCancel,
-    /// Start an unlock; `UnlockPass` retries it with the typed passphrase.
+    /// The Unlock button; `UnlockPass` retries an ask with the typed
+    /// passphrase.
     Unlock,
-    NeedPassphrase(String),
     UnlockPass,
     UnlockCancel,
-    Unlocked(Result<String, String>),
+    /// An unlock ended; `true` when it was the automatic one.
+    Unlocked(bool, UnlockEnd),
 }
+
+/// How an unlock ask ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnlockEnd {
+    /// The outcome line.
+    Line(String),
+    /// Nothing to do (nothing locked, no key set): said only when asked by
+    /// hand.
+    Quiet(String),
+    /// The key at this path is encrypted and the ask carried no passphrase.
+    NeedPass(String),
+    /// `down`: the daemon did not answer, so the automatic ask runs again
+    /// once it does.
+    Failed { line: String, down: bool },
+}
+
+/// The automatic ask's answer once this session has asked for the
+/// passphrase.
+const SPENT_PROMPT: &str =
+    "secrets stay locked: the passphrase was already asked this session; Unlock… asks again";
 
 /// The mint request body, or what is missing.
 fn mint_body(f: &MintForm, ws: Option<&str>) -> Result<Value, String> {
@@ -193,54 +217,58 @@ fn any_locked(pending: &Value) -> bool {
 /// The unlock flow (the CLI's `msks secret unlock`): the pending rows
 /// first, so a warm store reads no key file; an encrypted key without
 /// `pass` ends in a passphrase prompt; then decrypt and upload.
-async fn unlock_flow(c: Arc<Client>, pass: Option<String>) -> Msg {
-    let r: Result<String, String> = async {
-        let pending = match c
-            .request(Method::GET, "/api/v1/secrets/pending", None)
+async fn unlock_flow(c: Arc<Client>, pass: Option<String>) -> UnlockEnd {
+    let failed = |line: String, down: bool| UnlockEnd::Failed {
+        line: format!("unlock: {line}"),
+        down,
+    };
+    let pending = match c
+        .request(Method::GET, "/api/v1/secrets/pending", None)
+        .await
+    {
+        Ok((st, v)) if st < 400 => v,
+        Ok((st, v)) => return failed(format!("{st} {}", v["detail"]), false),
+        Err(e) => return failed(e.to_string(), true),
+    };
+    if !any_locked(&pending) {
+        return UnlockEnd::Quiet("nothing is locked".into());
+    }
+    let path = match crate::secret::identity_path() {
+        Ok(p) => p,
+        Err(e) => return UnlockEnd::Quiet(e.to_string()),
+    };
+    let key = match std::fs::read(&path) {
+        Ok(k) => k,
+        Err(e) => return failed(format!("cannot read {path}: {e}"), false),
+    };
+    match msks_age::key_is_encrypted(&key) {
+        Ok(true) if pass.as_deref().is_none_or(str::is_empty) => {
+            return UnlockEnd::NeedPass(path);
+        }
+        Ok(_) => {}
+        Err(e) => return failed(format!("{path}: {e}"), false),
+    }
+    let opened = match tokio::task::spawn_blocking(move || open_pending(&pending, &key, pass)).await
+    {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return failed(e.to_string(), false),
+        Err(e) => return failed(e.to_string(), false),
+    };
+    if !opened.items.is_empty() {
+        match c
+            .request(
+                Method::POST,
+                "/api/v1/secrets/unlock",
+                Some(unlock_body(&opened.items)),
+            )
             .await
         {
-            Ok((st, v)) if st < 400 => v,
-            Ok((st, v)) => return Err(format!("{st} {}", v["detail"])),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !any_locked(&pending) {
-            return Ok("nothing is locked".into());
+            Ok((st, _)) if st < 400 => {}
+            Ok((st, v)) => return failed(format!("{st} {}", v["detail"]), false),
+            Err(e) => return failed(e.to_string(), true),
         }
-        let path = crate::secret::identity_path().map_err(|e| e.to_string())?;
-        let key = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let enc = msks_age::key_is_encrypted(&key).map_err(|e| format!("{path}: {e}"))?;
-        if enc && pass.as_deref().is_none_or(str::is_empty) {
-            return Err(String::new());
-        }
-        let opened = tokio::task::spawn_blocking(move || open_pending(&pending, &key, pass))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        if !opened.items.is_empty() {
-            match c
-                .request(
-                    Method::POST,
-                    "/api/v1/secrets/unlock",
-                    Some(unlock_body(&opened.items)),
-                )
-                .await
-            {
-                Ok((st, _)) if st < 400 => {}
-                Ok((st, v)) => return Err(format!("{st} {}", v["detail"])),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(unlock_line(&opened))
     }
-    .await;
-    match r {
-        // The empty error is the one that asks for the passphrase.
-        Err(e) if e.is_empty() => {
-            Msg::NeedPassphrase(std::env::var("MSKSC_IDENTITY_FILE").unwrap_or_default())
-        }
-        Ok(l) => Msg::Unlocked(Ok(l)),
-        Err(e) => Msg::Unlocked(Err(format!("unlock: {e}"))),
-    }
+    UnlockEnd::Line(unlock_line(&opened))
 }
 
 /// One API call whose outcome is a status line.
@@ -287,6 +315,16 @@ pub struct Gui {
     pass_for: Option<String>,
     /// Wiped after each attempt.
     passphrase: String,
+    /// An unlock ask is out (one at a time).
+    unlocking: bool,
+    /// The ask out (or prompting) is the automatic one.
+    unlock_auto: bool,
+    /// This session already asked for the passphrase: the automatic ask
+    /// does not ask again, the button does.
+    pass_asked: bool,
+    /// The automatic ask found the daemon down: run it again on the next
+    /// good load.
+    unlock_retry: bool,
 }
 
 /// An `/events` frame as a decider message, if it is one.
@@ -377,7 +415,7 @@ async fn load(c: Arc<Client>, tab: usize, path: String) -> Msg {
 
 impl Gui {
     fn boot(c: Client) -> (Self, Task<Msg>) {
-        let g = Gui {
+        let mut g = Gui {
             c: Arc::new(c),
             tab: 0,
             rows: vec![],
@@ -393,9 +431,29 @@ impl Gui {
             confirm_revoke: false,
             pass_for: None,
             passphrase: String::new(),
+            unlocking: false,
+            unlock_auto: false,
+            pass_asked: false,
+            unlock_retry: false,
         };
-        let t = g.refresh();
+        let t = Task::batch([g.refresh(), g.start_unlock(true, None)]);
         (g, t)
+    }
+
+    /// Send an unlock ask (`auto`: the automatic one), unless one is out.
+    fn start_unlock(&mut self, auto: bool, pass: Option<String>) -> Task<Msg> {
+        if self.unlocking {
+            return Task::none();
+        }
+        self.unlocking = true;
+        self.unlock_auto = auto;
+        if !auto || pass.is_some() {
+            self.status = "unlocking…".into();
+            self.status_err = false;
+        }
+        Task::perform(unlock_flow(self.c.clone(), pass), move |e| {
+            Msg::Unlocked(auto, e)
+        })
     }
 
     fn refresh(&self) -> Task<Msg> {
@@ -420,8 +478,6 @@ impl Gui {
                 self.sentinel = None;
                 self.secret = None;
                 self.confirm_revoke = false;
-                self.pass_for = None;
-                self.passphrase.clear();
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -437,6 +493,10 @@ impl Gui {
                         if self.status_err {
                             self.status.clear();
                             self.status_err = false;
+                        }
+                        // The daemon answers again: the armed re-run, once.
+                        if std::mem::take(&mut self.unlock_retry) && !self.pass_asked {
+                            return self.start_unlock(true, None);
                         }
                     }
                     Err(e) => {
@@ -597,15 +657,10 @@ impl Gui {
                 call_task(self.c.clone(), Method::DELETE, p, None, "revoke".into())
             }
             Msg::Unlock => {
-                self.status = "unlocking…".into();
-                self.status_err = false;
-                Task::perform(unlock_flow(self.c.clone(), None), |m| m)
-            }
-            Msg::NeedPassphrase(path) => {
-                self.pass_for = Some(path);
-                self.status = "the key asks for its passphrase".into();
-                self.status_err = false;
-                text_input::focus(PASS_ID)
+                if self.pass_for.is_some() {
+                    return Task::none();
+                }
+                self.start_unlock(false, None)
             }
             Msg::UnlockPass => {
                 if self.passphrase.is_empty() {
@@ -613,23 +668,51 @@ impl Gui {
                 }
                 let pass = std::mem::take(&mut self.passphrase);
                 self.pass_for = None;
-                self.status = "unlocking…".into();
-                self.status_err = false;
-                Task::perform(unlock_flow(self.c.clone(), Some(pass)), |m| m)
+                self.start_unlock(self.unlock_auto, Some(pass))
             }
             Msg::UnlockCancel => {
                 self.pass_for = None;
                 self.passphrase.clear();
-                self.status = "unlock cancelled".into();
+                self.status = "unlock cancelled; secrets stay locked".into();
                 self.status_err = false;
                 Task::none()
             }
-            Msg::Unlocked(r) => {
-                self.pass_for = None;
+            Msg::Unlocked(auto, end) => {
+                self.unlocking = false;
                 self.passphrase.clear();
-                self.status_err = false;
-                self.status = r.unwrap_or_else(|e| e);
-                self.refresh()
+                match end {
+                    UnlockEnd::Line(l) => {
+                        self.status = l;
+                        self.status_err = false;
+                        return self.refresh();
+                    }
+                    UnlockEnd::Quiet(l) => {
+                        if !auto {
+                            self.status = l;
+                            self.status_err = false;
+                        }
+                    }
+                    UnlockEnd::NeedPass(_) if auto && self.pass_asked => {
+                        self.status = SPENT_PROMPT.into();
+                        self.status_err = false;
+                    }
+                    UnlockEnd::NeedPass(path) => {
+                        self.pass_asked = true;
+                        self.unlock_auto = auto;
+                        self.pass_for = Some(path);
+                        self.status = "the key asks for its passphrase".into();
+                        self.status_err = false;
+                        return text_input::focus(PASS_ID);
+                    }
+                    UnlockEnd::Failed { line, down } => {
+                        if auto && down && !self.pass_asked {
+                            self.unlock_retry = true;
+                        }
+                        self.status = line;
+                        self.status_err = false;
+                    }
+                }
+                Task::none()
             }
         }
     }
@@ -654,6 +737,22 @@ impl Gui {
             );
             held = held.push(r);
         }
+        // The passphrase prompt stands above the tabs: the automatic unlock
+        // asks from whatever tab is open.
+        let prompt = self.pass_for.as_ref().map(|path| {
+            row![
+                text(format!("Unlock secrets: passphrase for {path}:")),
+                text_input("passphrase", &self.passphrase)
+                    .id(PASS_ID)
+                    .secure(true)
+                    .on_input(|v| Msg::Edit(Field::Passphrase, v))
+                    .on_submit(Msg::UnlockPass),
+                button("Unlock").on_press(Msg::UnlockPass),
+                button("Cancel").on_press(Msg::UnlockCancel),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+        });
         let mut list = Column::new().spacing(2);
         if self.tab == 3 {
             // Rules as read-only JSON lines.
@@ -698,27 +797,10 @@ impl Gui {
                     )
                     .push(button("Renew").on_press_maybe(picked.then_some(Msg::Renew)))
                     .push(button("Revoke").on_press_maybe(picked.then_some(Msg::Revoke)))
-                    .push(
-                        button("Unlock…")
-                            .on_press_maybe(self.pass_for.is_none().then_some(Msg::Unlock)),
-                    )
+                    .push(button("Unlock…").on_press_maybe(
+                        (self.pass_for.is_none() && !self.unlocking).then_some(Msg::Unlock),
+                    ))
             };
-            if let Some(path) = &self.pass_for {
-                secrets = secrets.push(
-                    row![
-                        text(format!("passphrase for {path}:")),
-                        text_input("passphrase", &self.passphrase)
-                            .id(PASS_ID)
-                            .secure(true)
-                            .on_input(|v| Msg::Edit(Field::Passphrase, v))
-                            .on_submit(Msg::UnlockPass),
-                        button("Unlock").on_press(Msg::UnlockPass),
-                        button("Cancel").on_press(Msg::UnlockCancel),
-                    ]
-                    .spacing(6)
-                    .align_y(iced::Alignment::Center),
-                );
-            }
             let f = &self.mint;
             let scope = match &self.ws {
                 Some(w) => format!("Only workspace {w}"),
@@ -762,6 +844,7 @@ impl Gui {
             }
         }
         Column::new()
+            .push_maybe(prompt)
             .push_maybe((!self.held.is_empty()).then_some(held))
             .push(tabs)
             .push(scrollable(list).height(iced::Length::Fill))
@@ -1051,30 +1134,120 @@ mod tests {
         assert!(any_locked(&json!([{"unlocked": false, "blobs": [{}]}])));
     }
 
+    fn need(p: &str) -> UnlockEnd {
+        UnlockEnd::NeedPass(p.into())
+    }
+
+    fn down() -> UnlockEnd {
+        UnlockEnd::Failed {
+            line: "unlock: connection refused".into(),
+            down: true,
+        }
+    }
+
     #[test]
-    fn the_passphrase_prompt_is_wiped_after_use_and_on_leaving() {
+    fn the_passphrase_prompt_is_wiped_after_use_and_stays_across_tabs() {
         let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        assert!(g.unlocking, "boot sends the automatic ask");
+        let _ = g.update(Msg::Unlocked(
+            true,
+            UnlockEnd::Quiet("nothing is locked".into()),
+        ));
         let _ = g.update(Msg::Tab(1));
-        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
+        let _ = g.update(Msg::Unlock);
+        let _ = g.update(Msg::Unlocked(false, need("/k/id")));
         assert_eq!(g.pass_for.as_deref(), Some("/k/id"));
         // Enter with nothing typed does nothing.
         let _ = g.update(Msg::UnlockPass);
         assert!(g.pass_for.is_some());
+        // The prompt is a banner: switching tabs keeps it.
         let _ = g.update(Msg::Edit(Field::Passphrase, "hunter22".into()));
-        let _ = g.update(Msg::UnlockPass);
-        assert!(g.pass_for.is_none() && g.passphrase.is_empty());
-        let _ = g.update(Msg::Unlocked(Err(
-            "unlock: the private key's passphrase is wrong".into(),
-        )));
-        assert!(g.status.contains("passphrase is wrong"));
-        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
-        let _ = g.update(Msg::Edit(Field::Passphrase, "half".into()));
         let _ = g.update(Msg::Tab(0));
-        assert!(g.pass_for.is_none() && g.passphrase.is_empty());
-        let _ = g.update(Msg::Tab(1));
-        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
+        assert_eq!(g.pass_for.as_deref(), Some("/k/id"));
+        let _ = g.update(Msg::UnlockPass);
+        assert!(g.pass_for.is_none() && g.passphrase.is_empty() && g.unlocking);
+        let wrong = UnlockEnd::Failed {
+            line: "unlock: the private key's passphrase is wrong".into(),
+            down: false,
+        };
+        let _ = g.update(Msg::Unlocked(false, wrong));
+        assert!(g.status.contains("passphrase is wrong") && !g.unlocking);
+        let _ = g.update(Msg::Unlock);
+        let _ = g.update(Msg::Unlocked(false, need("/k/id")));
         let _ = g.update(Msg::Edit(Field::Passphrase, "half".into()));
         let _ = g.update(Msg::UnlockCancel);
         assert!(g.pass_for.is_none() && g.passphrase.is_empty());
+    }
+
+    #[test]
+    fn the_automatic_unlock_is_quiet_and_asks_the_passphrase_once() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        // Nothing locked, or no key set: nothing said.
+        let _ = g.update(Msg::Unlocked(
+            true,
+            UnlockEnd::Quiet("nothing is locked".into()),
+        ));
+        assert!(g.status.is_empty() && !g.unlocking);
+        // By hand the same end is said.
+        let _ = g.update(Msg::Unlock);
+        assert!(g.unlocking);
+        let _ = g.update(Msg::Unlock);
+        let _ = g.update(Msg::Unlocked(
+            false,
+            UnlockEnd::Quiet("nothing is locked".into()),
+        ));
+        assert_eq!(g.status, "nothing is locked");
+        // The automatic ask prompts, from any tab.
+        let _ = g.update(Msg::Unlocked(true, need("/k/id")));
+        assert_eq!((g.tab, g.pass_for.as_deref()), (0, Some("/k/id")));
+        let _ = g.update(Msg::UnlockCancel);
+        // Asked once: a later automatic ask does not prompt again.
+        let _ = g.update(Msg::Unlocked(true, need("/k/id")));
+        assert!(g.pass_for.is_none());
+        assert_eq!(g.status, SPENT_PROMPT);
+        // The button still does.
+        let _ = g.update(Msg::Unlocked(false, need("/k/id")));
+        assert_eq!(g.pass_for.as_deref(), Some("/k/id"));
+        // An unlock that opened something says so.
+        let _ = g.update(Msg::Edit(Field::Passphrase, "pw".into()));
+        let _ = g.update(Msg::UnlockPass);
+        let _ = g.update(Msg::Unlocked(
+            false,
+            UnlockEnd::Line("unlocked: */GH".into()),
+        ));
+        assert_eq!(g.status, "unlocked: */GH");
+    }
+
+    #[test]
+    fn a_daemon_outage_arms_one_automatic_rerun() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let _ = g.update(Msg::Unlocked(true, down()));
+        assert!(g.unlock_retry && g.status.contains("connection refused"));
+        // Loads that fail do not fire it; the first good one does, once.
+        let _ = g.update(Msg::Loaded(0, Err("down".into())));
+        assert!(g.unlock_retry && !g.unlocking);
+        let _ = g.update(Msg::Loaded(0, Ok(vec![])));
+        assert!(!g.unlock_retry && g.unlocking);
+        let _ = g.update(Msg::Unlocked(
+            true,
+            UnlockEnd::Quiet("nothing is locked".into()),
+        ));
+        let _ = g.update(Msg::Loaded(0, Ok(vec![])));
+        assert!(!g.unlocking);
+        // By hand, or after a refusal, nothing is armed.
+        let _ = g.update(Msg::Unlock);
+        let _ = g.update(Msg::Unlocked(false, down()));
+        assert!(!g.unlock_retry);
+        let refused = UnlockEnd::Failed {
+            line: "unlock: 403".into(),
+            down: false,
+        };
+        let _ = g.update(Msg::Unlocked(true, refused));
+        assert!(!g.unlock_retry);
+        // Once the prompt was spent, an outage arms nothing either.
+        let _ = g.update(Msg::Unlocked(true, need("/k/id")));
+        let _ = g.update(Msg::UnlockCancel);
+        let _ = g.update(Msg::Unlocked(true, down()));
+        assert!(!g.unlock_retry);
     }
 }
