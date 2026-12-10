@@ -383,16 +383,16 @@ fn images_rename_and_errors() {
     let code = curl(&[
         "-X",
         "PUT",
-        "--data-binary",
-        &format!("@{}", junk.display()),
+        "-T",
+        junk.to_str().unwrap(),
         "http://x/api/v1/workspaces/cl1/home",
     ]);
     assert_eq!(code, "400", "a non-ext4 body is refused");
     let code = curl(&[
         "-X",
         "PUT",
-        "--data-binary",
-        &format!("@{}", exp.display()),
+        "-T",
+        exp.to_str().unwrap(),
         "http://x/api/v1/workspaces/cl1/home",
     ]);
     assert_eq!(code, "200", "the exported volume imports back");
