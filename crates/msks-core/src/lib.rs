@@ -5,6 +5,7 @@
 //! and `msks.settings` modules so the external contract stays the same.
 
 pub mod config;
+pub mod egress;
 pub mod error;
 pub mod mounts;
 pub mod settings;
