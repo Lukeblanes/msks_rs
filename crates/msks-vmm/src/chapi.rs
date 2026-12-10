@@ -88,13 +88,56 @@ impl CloudHypervisorApi {
         req.push_str("\r\n");
         req.push_str(&payload);
         s.write_all(req.as_bytes()).await.map_err(unreachable)?;
+        // The real server keeps the connection open after replying, so
+        // read the head, then exactly Content-Length body bytes (none for
+        // 204/1xx); only a reply with neither is read to EOF.
         let mut raw = Vec::new();
-        s.read_to_end(&mut raw).await.map_err(unreachable)?;
+        let mut tmp = [0u8; 4096];
+        let want = loop {
+            if let Some(w) = response_len(&raw) {
+                break Some(w);
+            }
+            let n = s.read(&mut tmp).await.map_err(unreachable)?;
+            if n == 0 {
+                break None;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+        if let Some(total) = want {
+            while raw.len() < total {
+                let n = s.read(&mut tmp).await.map_err(unreachable)?;
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+            }
+        }
         parse_response(path, &raw)
     }
 }
 
-/// Parse an HTTP/1.1 response read to EOF.
+/// Total length (head + body) of the response in `raw` once its head is
+/// complete and the length is known; `None` if more head is needed or the
+/// body runs to EOF.
+fn response_len(raw: &[u8]) -> Option<usize> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    if status == 204 || status == 304 || (100..200).contains(&status) {
+        return Some(split + 4);
+    }
+    head.lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| split + 4 + n)
+}
+
+/// Parse an HTTP/1.1 response.
 pub fn parse_response(path: &str, raw: &[u8]) -> Result<Option<Value>> {
     let split = raw
         .windows(4)

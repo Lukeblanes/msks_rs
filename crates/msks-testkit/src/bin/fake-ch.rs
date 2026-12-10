@@ -78,11 +78,19 @@ async fn serve(mut conn: UnixStream, st: Arc<Mutex<State>>) {
     } else {
         "Error"
     };
-    let resp = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{reply}",
-        reply.len()
-    );
+    let resp = if code == 204 {
+        "HTTP/1.1 204 No Content\r\nServer: Cloud Hypervisor API\r\nConnection: keep-alive\r\n\r\n"
+            .to_string()
+    } else {
+        format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        )
+    };
     let _ = conn.write_all(resp.as_bytes()).await;
+    // Like the real server: keep the connection open after replying (and
+    // send no Content-Length on 204), so a client that reads to EOF hangs.
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
 }
 
 fn route(method: &str, path: &str, body: &[u8], st: &Arc<Mutex<State>>) -> (u16, String) {
