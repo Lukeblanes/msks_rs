@@ -4,6 +4,7 @@
 //! MIT, Chris McDonough). The types follow the original's `msks.spec`
 //! and `msks.settings` modules so the external contract stays the same.
 
+pub mod config;
 pub mod error;
 pub mod settings;
 pub mod spec;

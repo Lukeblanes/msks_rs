@@ -190,6 +190,14 @@ corta con el usuario.
 - `msks` CLI: `create|start|stop|rm|ls|console`.
 - Comprobación: el CLI Rust y el CLI Python manejan el mismo demonio; los tests de
   API del original pasan para estos endpoints.
+- **Estado (hecho):** SQLite (`tokens`, `workspaces`), API axum por unix socket y
+  HTTPS con CA propia, auth Bearer, CLI `msks` (`health|create|ls|info|start|stop|reset|rm|tokens`),
+  tests e2e (`crates/msks/tests/e2e.rs`) contra `msksd` + `fake-ch`.
+- **Fuera de la fase 2 (diferido):** `image` (400 hasta la fase 3), semilla cidata,
+  `PUT`/`PATCH`, rename, clone, mounts, `?owner=`, `console` (fase 5), sellado de
+  `alembic_version` (0025) cuando existan todas las tablas. No comprobado: el CLI
+  Python contra el demonio Rust; el peer-cred por grupo del socket (requiere
+  otro usuario/root).
 
 ### Fase 3: imágenes y volúmenes
 - `imagestore`: importar archivos y URL de manifiesto, catálogo, verificación de hash.

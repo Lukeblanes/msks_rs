@@ -16,10 +16,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio = { version = "1", features = ["full"] }
 
 msks-core = { path = "crates/msks-core" }
 msks-vmm = { path = "crates/msks-vmm" }
+msks-store = { path = "crates/msks-store" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

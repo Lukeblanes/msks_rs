@@ -9,9 +9,8 @@ authors.workspace = true
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+serde_yaml_ng = "0.10"
+serde_json.workspace = true
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

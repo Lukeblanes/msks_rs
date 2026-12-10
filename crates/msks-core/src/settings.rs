@@ -173,6 +173,80 @@ fn which(name: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// The API server's own settings (original: `ServerSettings`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerSettings {
+    /// TCP bind host; empty string turns the TCP listener off.
+    pub host: String,
+    pub port: u16,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    /// Unix socket path; `None` serves TCP alone.
+    pub socket: Option<PathBuf>,
+    pub socket_group: Option<String>,
+    pub db_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub bootstrap_token: Option<String>,
+}
+
+fn optional(env: &Env, name: &str) -> Option<String> {
+    env.get(name).filter(|v| !v.is_empty()).cloned()
+}
+
+impl ServerSettings {
+    pub fn from_env(env: &Env) -> Result<Self, String> {
+        let state_dir = VmmSettings::from_env(env)?.state_dir;
+        let port = match env.get("MSKSD_PORT") {
+            None => 8660,
+            Some(v) => v
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("MSKSD_PORT must be an integer, got {v:?}"))?,
+        };
+        let socket = match env.get("MSKSD_SOCKET") {
+            Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+            Some(_) => None,
+            None => env
+                .get("XDG_RUNTIME_DIR")
+                .filter(|d| !d.is_empty())
+                .map(|d| PathBuf::from(d).join("msks/msksd.sock")),
+        };
+        let bootstrap_token = optional(env, "MSKSD_BOOTSTRAP_TOKEN");
+        if let Some(t) = &bootstrap_token {
+            validate_token_plaintext(t).map_err(|e| format!("MSKSD_BOOTSTRAP_TOKEN: {e}"))?;
+        }
+        Ok(Self {
+            host: env
+                .get("MSKSD_HOST")
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            port,
+            tls_cert: optional(env, "MSKSD_TLS_CERT").map(PathBuf::from),
+            tls_key: optional(env, "MSKSD_TLS_KEY").map(PathBuf::from),
+            socket,
+            socket_group: optional(env, "MSKSD_SOCKET_GROUP"),
+            db_path: state_dir.join("msks.db"),
+            state_dir,
+            bootstrap_token,
+        })
+    }
+}
+
+/// HTTP `tchar` grammar every bearer token must fit (original #116).
+pub fn validate_token_plaintext(token: &str) -> Result<&str, String> {
+    let ok = !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c));
+    if ok {
+        Ok(token)
+    } else {
+        Err(format!(
+            "bearer tokens must fit the HTTP token grammar (letters, digits, and !#$%&'*+-.^_`|~); got {token:?}"
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +278,23 @@ mod tests {
         assert!(err.contains("MSKSD_HOME_MIB"), "{err}");
         let err = VmmSettings::from_env(&env(&[("MSKSD_SHUTDOWN_TIMEOUT_S", "x")])).unwrap_err();
         assert!(err.contains("MSKSD_SHUTDOWN_TIMEOUT_S"), "{err}");
+    }
+
+    #[test]
+    fn server_defaults_and_socket_rules() {
+        let s = ServerSettings::from_env(&env(&[
+            ("MSKSD_STATE_DIR", "/s"),
+            ("XDG_RUNTIME_DIR", "/run/u"),
+        ]))
+        .unwrap();
+        assert_eq!((s.host.as_str(), s.port), ("127.0.0.1", 8660));
+        assert_eq!(s.db_path, PathBuf::from("/s/msks.db"));
+        assert_eq!(s.socket, Some(PathBuf::from("/run/u/msks/msksd.sock")));
+        let s =
+            ServerSettings::from_env(&env(&[("MSKSD_SOCKET", ""), ("MSKSD_HOST", "")])).unwrap();
+        assert!(s.socket.is_none() && s.host.is_empty());
+        assert!(ServerSettings::from_env(&env(&[("MSKSD_BOOTSTRAP_TOKEN", "a b")])).is_err());
+        assert!(ServerSettings::from_env(&env(&[("MSKSD_PORT", "x")])).is_err());
     }
 
     #[test]

@@ -9,6 +9,19 @@ authors.workspace = true
 [dependencies]
 msks-core.workspace = true
 msks-vmm.workspace = true
+msks-store.workspace = true
+axum = "0.8"
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+serde.workspace = true
+tower = "0.5"
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
+libc.workspace = true
+time = "0.3"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
@@ -16,3 +29,7 @@ tokio.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+http-body-util = "0.1"

@@ -2,23 +2,36 @@
 //! MIT, Chris McDonough). Phase 1 ships only the `vm` debug subcommands that
 //! drive the microVM seam directly; the HTTP API arrives in phase 2.
 
+mod api;
+mod auth;
+mod server;
+mod tls;
+
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use msks_core::settings::{VmmSettings, live_env};
+use msks_core::config::{ConfigSource, layered_env};
+use msks_core::settings::{ServerSettings, VmmSettings, live_env};
 use msks_core::spec::VmSpec;
+use msks_store::Store;
 use msks_vmm::LocalCloudHypervisor;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Parser)]
 #[command(name = "msksd", version, about = "msks daemon")]
 struct Cli {
+    /// Config file: a path, or `none` for environment and defaults only.
+    #[arg(long, global = true)]
+    config: Option<String>,
     #[command(subcommand)]
-    command: Cmd,
+    command: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run the daemon (the default when no subcommand is given).
+    Serve,
     /// Drive one microVM directly (debug; reads MSKSD_* settings).
     Vm {
         #[command(subcommand)]
@@ -59,9 +72,14 @@ fn load_spec(path: &PathBuf) -> Result<VmSpec> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let settings = VmmSettings::from_env(&live_env()).map_err(anyhow::Error::msg)?;
+    let env = layered_env(&ConfigSource::from_arg(cli.config.as_deref()), &live_env())
+        .map_err(anyhow::Error::msg)?;
+    let settings = VmmSettings::from_env(&env).map_err(anyhow::Error::msg)?;
+    let action = match cli.command {
+        None | Some(Cmd::Serve) => return serve(&env).await,
+        Some(Cmd::Vm { action }) => action,
+    };
     let driver = LocalCloudHypervisor::new(settings);
-    let Cmd::Vm { action } = cli.command;
     match action {
         VmCmd::Prepare { spec } => driver.prepare(&load_spec(&spec)?).await?,
         VmCmd::Start { spec } => driver.launch(&load_spec(&spec)?).await?,
@@ -102,4 +120,56 @@ async fn console(driver: &LocalCloudHypervisor, id: &str) -> Result<()> {
         }
     };
     tokio::select! { r = up => r, r = down => r }
+}
+
+async fn serve(env: &msks_core::settings::Env) -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let vmm = VmmSettings::from_env(env).map_err(anyhow::Error::msg)?;
+    let server = ServerSettings::from_env(env).map_err(anyhow::Error::msg)?;
+    std::fs::create_dir_all(&vmm.state_dir)?;
+    let store = Store::open(&server.db_path).context("opening the database")?;
+    if let Some(token) = &server.bootstrap_token {
+        store.bootstrap_token(token)?;
+    }
+    let state = Arc::new(api::AppState {
+        store,
+        driver: LocalCloudHypervisor::new(vmm.clone()),
+        vmm,
+        host_name: hostname(),
+        server,
+    });
+    let mut tasks = tokio::task::JoinSet::new();
+    if let Some(path) = state.server.socket.clone() {
+        let st = state.clone();
+        tasks.spawn(async move { server::serve_unix(st, &path).await });
+    }
+    if !state.server.host.is_empty() {
+        let st = state.clone();
+        tasks.spawn(async move { server::serve_tcp(st).await });
+    }
+    if tasks.is_empty() {
+        anyhow::bail!("no listener configured: set MSKSD_SOCKET or MSKSD_HOST");
+    }
+    tokio::select! {
+        r = tasks.join_next() => { r.expect("a listener task")??; }
+        _ = tokio::signal::ctrl_c() => { tracing::info!("shutting down"); }
+    }
+    Ok(())
+}
+
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buffer length is passed; the result is NUL-terminated within it.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return "localhost".into();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
