@@ -440,7 +440,7 @@ impl NetManager {
     /// is bound before a chain can reference it and released after the chain
     /// stops doing so. Consent pins made under the old mode are discarded by
     /// the table swap.
-    pub async fn apply_policy(&self, id: &str, policy: EgressPolicy) -> Result<()> {
+    pub async fn apply_policy(&self, id: &str, policy: EgressPolicy) -> Result<bool> {
         let Some((att, queue, ports, shared, had_nfq)) = ({
             let live = self.live.lock().unwrap();
             live.get(id).map(|l| {
@@ -453,7 +453,7 @@ impl NetManager {
                 )
             })
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         let port = self.consent();
         if policy.gated() && port.is_none() {
@@ -492,7 +492,7 @@ impl NetManager {
         *shared.write().unwrap_or_else(|p| p.into_inner()) = policy.clone();
         let mut live = self.live.lock().unwrap();
         let Some(l) = live.get_mut(id) else {
-            return Ok(());
+            return Ok(false);
         };
         if let (Some(q), Some(p)) = (new_nfq, port) {
             let enforcer: Arc<dyn Enforcer> = Arc::new(Pins {
@@ -508,7 +508,7 @@ impl NetManager {
             }
             l.nfq = None;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn pins(&self, id: &str) -> Pins {

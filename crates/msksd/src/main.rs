@@ -5,6 +5,8 @@
 mod api;
 mod auth;
 mod clone;
+mod consent;
+mod egress_api;
 mod events;
 mod forward;
 mod images_api;
@@ -153,16 +155,33 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     let server = ServerSettings::from_env(env).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&vmm.state_dir)?;
     let store = Store::open(&server.db_path).context("opening the database")?;
+    store.set_audit_key(env.get("MSKSD_AUDIT_HMAC_KEY").map(|s| s.as_str()));
     if let Some(token) = &server.bootstrap_token {
         store.bootstrap_token(token)?;
     }
     msks_images::sweep_crash_leftovers(&vmm.state_dir);
+    let driver = make_driver(vmm.clone(), env)?;
+    let net_settings =
+        msks_core::settings::NetSettings::from_env(env).map_err(anyhow::Error::msg)?;
+    let hub = events::EventHub::new();
+    let consent = consent::ConsentEngine::new(
+        store.clone(),
+        hub.clone(),
+        driver.net().cloned(),
+        &net_settings,
+    );
+    consent.reap_startup();
+    consent.spawn_prune();
+    if let Some(n) = driver.net() {
+        n.set_consent(consent.port());
+    }
     let state = Arc::new(api::AppState {
         catalog_lock: tokio::sync::Mutex::new(()),
-        hub: events::EventHub::new(),
+        hub,
+        consent,
         proxies: Default::default(),
         store,
-        driver: make_driver(vmm.clone(), env)?,
+        driver,
         vmm,
         host_name: hostname(),
         server,

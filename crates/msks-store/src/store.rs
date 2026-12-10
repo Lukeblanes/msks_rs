@@ -570,6 +570,35 @@ impl Store {
         Ok(())
     }
 
+    /// Set the egress mode, and the allow list when one is given. `false`
+    /// when the workspace is gone.
+    pub fn set_egress_policy(
+        &self,
+        id: &str,
+        mode: &str,
+        allowlist: Option<&[String]>,
+    ) -> Result<bool> {
+        let db = self.db();
+        let n = match allowlist {
+            None => db.execute(
+                "UPDATE workspaces SET egress_mode = ?1, updated_at = ?2 WHERE id = ?3",
+                params![mode, now_text(), id],
+            )?,
+            Some(list) => {
+                let text = if list.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(list).unwrap())
+                };
+                db.execute(
+                    "UPDATE workspaces SET egress_mode = ?1, egress_allowlist = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![mode, text, now_text(), id],
+                )?
+            }
+        };
+        Ok(n > 0)
+    }
+
     /// Disk sizes (either may stay as it is).
     pub fn set_sizes(&self, id: &str, root_mib: Option<u64>, home_mib: Option<u64>) -> Result<()> {
         self.db().execute(

@@ -27,6 +27,7 @@ pub struct AppState {
     /// Serializes image imports and renames (the catalog swaps directories).
     pub catalog_lock: tokio::sync::Mutex<()>,
     pub hub: Arc<crate::events::EventHub>,
+    pub consent: Arc<crate::consent::ConsentEngine>,
     pub proxies: crate::proxies::Proxies,
 }
 
@@ -121,6 +122,22 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(create_workspace).get(list_workspaces),
         )
         .route("/api/v1/workspaces/{id}/ssh-key", get(workspace_ssh_key))
+        .route(
+            "/api/v1/workspaces/{id}/egress",
+            get(crate::egress_api::get_egress),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/egress/policy",
+            axum::routing::put(crate::egress_api::set_policy),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/egress/requests",
+            get(crate::egress_api::list_requests),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/egress/requests/{rid}",
+            post(crate::egress_api::decide).delete(crate::egress_api::revoke),
+        )
         .route(
             "/api/v1/workspaces/{id}",
             get(get_workspace)
@@ -787,6 +804,7 @@ async fn stop_workspace(
         return Err(e.into());
     }
     crate::proxies::stop_workspace(&st, &w).await;
+    st.consent.on_workspace_stop(&w.id);
     announce(&st, &w, "stopped").await?;
     Ok(Json(json!({"id": w.id, "status": "stopped"})))
 }
@@ -802,6 +820,7 @@ async fn reset_workspace(
         st.driver.kill(&w.id).await?;
     }
     crate::proxies::stop_workspace(&st, &w).await;
+    st.consent.on_workspace_stop(&w.id);
     st.driver.reset(&w.id).await?;
     announce(&st, &w, "created").await?;
     Ok(Json(json!({"id": w.id, "status": "created"})))
@@ -818,6 +837,7 @@ async fn delete_workspace(
         st.driver.kill(&w.id).await?;
     }
     crate::proxies::stop_workspace(&st, &w).await;
+    st.consent.on_workspace_stop(&w.id);
     st.driver.cleanup(&w.id).await?;
     let id = w.id.clone();
     db(&st, move |s| s.delete_workspace(&id)).await?;

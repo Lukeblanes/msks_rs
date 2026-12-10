@@ -120,7 +120,7 @@ impl FlowConsumer {
         let shared = self.interactive && name.is_some() && self.names.shared(&ip);
         match verdict {
             Verdict::Allow { ttl } => {
-                if !shared {
+                if !shared && ttl > 0.0 {
                     self.enforcer.allow(&ip, Some(dport), ttl).await;
                 }
                 true

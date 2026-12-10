@@ -128,6 +128,7 @@ pub(crate) async fn close_with(mut socket: WebSocket, code: u16, reason: &str) {
 async fn serve(st: Arc<AppState>, caller: Caller, mut socket: WebSocket) {
     let bypass = caller.0 == 0 || caller.0 == msks_store::daemon_uid();
     let sub = st.hub.subscribe((!bypass).then_some(caller.0));
+    let client = st.consent.new_client();
     loop {
         tokio::select! {
             frame = sub.next() => {
@@ -136,11 +137,59 @@ async fn serve(st: Arc<AppState>, caller: Caller, mut socket: WebSocket) {
                 }
             }
             incoming = socket.recv() => match incoming {
-                // Control frames from deciders arrive with phase 6; ignored now.
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Text(t))) => {
+                    register_decider(&st, &caller, client, &mut socket, t.as_str()).await;
+                }
                 Some(Ok(_)) => {}
             },
         }
+    }
+    st.consent.deregister(client);
+}
+
+/// `{"type": "egress.decider", "workspace": "<id or name>"}`: this socket now
+/// decides for the workspace; it gets the rules view and the live holds first.
+async fn register_decider(
+    st: &Arc<AppState>,
+    caller: &Caller,
+    client: u64,
+    socket: &mut WebSocket,
+    text: &str,
+) {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    if v["type"] != "egress.decider" {
+        return;
+    }
+    let Some(reference) = v["workspace"].as_str() else {
+        return;
+    };
+    let (store, r, viewer) = (st.store.clone(), reference.to_string(), caller.viewer());
+    let found = tokio::task::spawn_blocking(move || store.resolve(&r, viewer))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .flatten();
+    let send = |event: &str, data: Value| {
+        Message::Text(json!({"event": event, "data": data}).to_string().into())
+    };
+    let Some(w) = found else {
+        let _ = socket
+            .send(send(
+                "egress.decider_rejected",
+                json!({"reason": "unknown workspace"}),
+            ))
+            .await;
+        return;
+    };
+    st.consent.register_decider(client, &w.id);
+    if let Some(rules) = st.consent.rules_frame(&w.id) {
+        let _ = socket.send(send("egress.rules", rules)).await;
+    }
+    for pending in st.consent.snapshot(&w.id) {
+        let _ = socket.send(send("egress.request", pending)).await;
     }
 }
 
