@@ -275,6 +275,120 @@ fn images_rename_and_errors() {
     let (ok, _, _) = run(&["info", "renamed"]);
     assert!(ok);
 
+    // Seed: a key, a login user and a payload bake a cidata disk at create.
+    std::fs::write(dir.join("ud.yaml"), "#cloud-config\nruncmd: [true]\n").unwrap();
+    let (ok, out, err) = run(&[
+        "create",
+        "seeded",
+        "--image",
+        "alp",
+        "--ssh-key",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPlaceholderKeyForTests0000000000000000 me@host",
+        "--user",
+        "alice",
+        "--user-data-file",
+        dir.join("ud.yaml").to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let seed = dir
+        .join("vms")
+        .join(v["id"].as_str().unwrap())
+        .join("seed.img");
+    let bytes = std::fs::read(&seed).expect("seed.img baked at create");
+    assert!(bytes.windows(6).any(|w| w == b"CIDATA") || bytes.windows(6).any(|w| w == b"cidata"));
+    assert!(bytes.windows(8).any(|w| w == b"user-dat"));
+
+    // Clone: a copy under a new name, the allowlist stays unless asked.
+    let (ok, out, err) = run(&["clone", "renamed", "cl1"]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "cl1");
+    assert_eq!(v["image_hash"].as_str().unwrap(), hash);
+    let id = v["id"].as_str().unwrap();
+    assert!(dir.join("volumes").join(format!("{id}.ext4")).exists());
+    assert!(dir.join("vms").join(id).join("root.qcow2").exists());
+    let (ok, _, err) = run(&["clone", "renamed", "cl1"]);
+    assert!(!ok && err.contains("409"), "{err}");
+    let (_, out, _) = run(&["start", "cl1"]);
+    assert!(out.contains("running"), "{out}");
+    let (ok, _, err) = run(&["clone", "cl1", "cl2"]);
+    assert!(!ok && err.contains("stop it before cloning"), "{err}");
+
+    // Resize: nothing named is a 400; the root only grows; home moves.
+    let (ok, _, err) = run(&["resize", "cl1", "--cpus", "2"]);
+    assert!(!ok && err.contains("409"), "running: {err}"); // cl1 is running
+    let (_, _, _) = run(&["stop", "cl1"]);
+    let (ok, _, err) = run(&["resize", "cl1"]);
+    assert!(!ok && err.contains("nothing to resize"), "{err}");
+    let (ok, _, err) = run(&["resize", "cl1", "--root-mib", "512"]);
+    assert!(!ok && err.contains("only grows"), "{err}");
+    let (ok, out, err) = run(&[
+        "resize",
+        "cl1",
+        "--root-mib",
+        "21000",
+        "--home-mib",
+        "2048",
+        "--cpus",
+        "2",
+    ]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["root_mib"], 21000);
+    assert_eq!(v["home_mib"], 2048);
+    assert_eq!(v["cpus"], 2);
+    assert_eq!(v["sizes_pending"], true);
+    let changes = v["changes"].to_string();
+    assert!(
+        changes.contains("root grew") && changes.contains("home shrank"),
+        "{changes}"
+    );
+
+    // Home export/import over the unix socket (curl is the raw client).
+    let sock = dir.join("s.sock");
+    let curl = |args: &[&str]| {
+        let sink = !args.contains(&"-o");
+        let o = Command::new("curl")
+            .args(["-s", "-w", "%{http_code}", "--unix-socket"])
+            .arg(&sock)
+            .args(if sink {
+                &["-o", "/dev/null"][..]
+            } else {
+                &[][..]
+            })
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let exp = dir.join("home-export.img");
+    let code = curl(&[
+        "-o",
+        exp.to_str().unwrap(),
+        "http://x/api/v1/workspaces/cl1/home",
+    ]);
+    assert_eq!(code, "200");
+    assert_eq!(std::fs::metadata(&exp).unwrap().len(), 2048 * 1024 * 1024);
+    let junk = dir.join("junk");
+    std::fs::write(&junk, vec![7u8; 3 * 1024 * 1024]).unwrap();
+    let code = curl(&[
+        "-X",
+        "PUT",
+        "--data-binary",
+        &format!("@{}", junk.display()),
+        "http://x/api/v1/workspaces/cl1/home",
+    ]);
+    assert_eq!(code, "400", "a non-ext4 body is refused");
+    let code = curl(&[
+        "-X",
+        "PUT",
+        "--data-binary",
+        &format!("@{}", exp.display()),
+        "http://x/api/v1/workspaces/cl1/home",
+    ]);
+    assert_eq!(code, "200", "the exported volume imports back");
+
     // Storage report answers.
     let (ok, out, err) = run(&["storage"]);
     assert!(ok, "{err}");

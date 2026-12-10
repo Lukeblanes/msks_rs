@@ -4,9 +4,12 @@
 
 mod api;
 mod auth;
+mod clone;
 mod images_api;
+mod resize;
 mod server;
 mod tls;
+mod volumes;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

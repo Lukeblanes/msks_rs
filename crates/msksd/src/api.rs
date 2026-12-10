@@ -75,11 +75,11 @@ impl From<StoreError> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
-type Shared = State<Arc<AppState>>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type Shared = State<Arc<AppState>>;
 
 /// Run a blocking store call off the async threads.
-async fn db<T: Send + 'static>(
+pub(crate) async fn db<T: Send + 'static>(
     st: &Arc<AppState>,
     f: impl FnOnce(Store) -> Result<T, StoreError> + Send + 'static,
 ) -> ApiResult<T> {
@@ -111,6 +111,22 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/workspaces/{id}/stop", post(stop_workspace))
         .route("/api/v1/workspaces/{id}/reset", post(reset_workspace))
         .route("/api/v1/workspaces/{id}/rename", post(rename_workspace))
+        .route(
+            "/api/v1/workspaces/{id}/home",
+            get(crate::volumes::export_home).put(crate::volumes::import_home),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/root",
+            get(crate::volumes::export_root).put(crate::volumes::import_root),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/resize",
+            post(crate::resize::resize_workspace),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/clone",
+            post(crate::clone::clone_workspace),
+        )
         .merge(crate::images_api::routes())
         .with_state(state)
 }
@@ -194,11 +210,17 @@ struct WorkspaceCreate {
     mounts: Option<Value>,
 }
 
-const HOME_MIB_FLOOR: i64 = 2048;
+pub(crate) const HOME_MIB_FLOOR: i64 = 2048;
 const EGRESS_MODES: [&str; 3] = ["allow", "static", "interactive"];
 const SECRET_COVERAGES: [&str; 2] = ["all", "scoped"];
 
-fn check_range(loc: &str, v: Option<i64>, lo: i64, hi: i64, default: i64) -> ApiResult<i64> {
+pub(crate) fn check_range(
+    loc: &str,
+    v: Option<i64>,
+    lo: i64,
+    hi: i64,
+    default: i64,
+) -> ApiResult<i64> {
     let v = v.unwrap_or(default);
     if v < lo || v > hi {
         return Err(ApiError::validation(
@@ -229,7 +251,7 @@ fn login_name_ok(s: &str) -> bool {
 }
 
 /// `algo base64 [comment]` -> `algo base64` (original: `normalize_public_key`).
-fn normalize_public_key(raw: &str) -> Result<(String, String), String> {
+pub(crate) fn normalize_public_key(raw: &str) -> Result<(String, String), String> {
     let mut it = raw.split_whitespace();
     let (Some(algo), Some(body)) = (it.next(), it.next()) else {
         return Err("ssh_pubkey must be one 'algorithm base64-key [comment]' line".into());
@@ -394,6 +416,11 @@ async fn create_workspace(
         spec.cmdline = c.clone();
     }
     spec.initrd = initrd.as_ref().map(PathBuf::from);
+    spec.name = name.clone();
+    spec.user_data = b.user_data.clone();
+    spec.ssh_pubkey = ssh_pubkey.clone();
+    spec.login_user = b.user.clone();
+    spec.timezone = host_timezone();
     if let Err(e) = st.driver.prepare(&spec).await {
         return Err(e.into());
     }
@@ -432,7 +459,7 @@ async fn create_workspace(
     }
 }
 
-fn ws_json(w: &Workspace) -> Value {
+pub(crate) fn ws_json(w: &Workspace) -> Value {
     let mut v = serde_json::to_value(w).unwrap_or(Value::Null);
     v["mount_issues"] = json!([]);
     v
@@ -460,7 +487,7 @@ async fn list_workspaces(State(st): Shared, scope: Scoped) -> ApiResult<Json<Vec
     ))
 }
 
-async fn workspace_or_404(
+pub(crate) async fn workspace_or_404(
     st: &Arc<AppState>,
     reference: String,
     viewer: Viewer,
@@ -532,7 +559,7 @@ async fn rename_workspace(
     )))
 }
 
-fn host_mismatch(st: &AppState, w: &Workspace) -> ApiResult<()> {
+pub(crate) fn host_mismatch(st: &AppState, w: &Workspace) -> ApiResult<()> {
     match &w.host {
         Some(h) if *h != st.host_name => Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -555,6 +582,10 @@ fn spec_for(st: &AppState, w: &Workspace) -> VmSpec {
     spec.initrd = w.initrd.as_ref().map(PathBuf::from);
     spec.egress = w.egress;
     spec.name = w.name.clone();
+    spec.user_data = w.user_data.clone();
+    spec.ssh_pubkey = w.ssh_pubkey.clone();
+    spec.login_user = w.login_user.clone();
+    spec.timezone = w.timezone.clone();
     let _ = st;
     spec
 }

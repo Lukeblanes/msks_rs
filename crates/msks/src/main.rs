@@ -40,6 +40,15 @@ enum Cmd {
         root_mib: Option<i64>,
         #[arg(long)]
         home_mib: Option<i64>,
+        /// A cloud-init payload file (#cloud-config or a #! script).
+        #[arg(long)]
+        user_data_file: Option<String>,
+        /// An ssh public key line, or a path to a .pub file.
+        #[arg(long)]
+        ssh_key: Option<String>,
+        /// Login user to provision in the guest.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// List workspaces.
     Ls,
@@ -64,6 +73,26 @@ enum Cmd {
     Rename {
         workspace: String,
         new_name: String,
+    },
+    /// Copy a stopped workspace into a new one.
+    Clone {
+        workspace: String,
+        new_name: String,
+        /// Carry the source's egress allowlist over.
+        #[arg(long)]
+        copy_allowlist: bool,
+    },
+    /// Resize a stopped workspace's disks or topology.
+    Resize {
+        workspace: String,
+        #[arg(long)]
+        root_mib: Option<i64>,
+        #[arg(long)]
+        home_mib: Option<i64>,
+        #[arg(long)]
+        cpus: Option<i64>,
+        #[arg(long)]
+        mem_mib: Option<i64>,
     },
     /// Disk usage and pressure report.
     Storage,
@@ -165,9 +194,23 @@ async fn run(cli: Cli) -> Result<()> {
             mem_mib,
             root_mib,
             home_mib,
+            user_data_file,
+            ssh_key,
+            user,
         } => {
             let mut m = serde_json::Map::new();
             m.insert("name".into(), name.into());
+            if let Some(f) = user_data_file {
+                m.insert("user_data".into(), std::fs::read_to_string(&f)?.into());
+            }
+            if let Some(k) = ssh_key {
+                let line = match std::fs::read_to_string(&k) {
+                    Ok(t) => t.trim().to_string(),
+                    Err(_) => k,
+                };
+                m.insert("ssh_pubkey".into(), line.into());
+            }
+            opt(&mut m, "user", user);
             opt(&mut m, "image", image);
             opt(&mut m, "kernel", kernel);
             opt(&mut m, "rootfs", rootfs);
@@ -205,6 +248,39 @@ async fn run(cli: Cli) -> Result<()> {
                 Method::POST,
                 &ws(&workspace, "/rename"),
                 Some(json!({"name": new_name})),
+            )
+            .await?
+        }
+        Cmd::Clone {
+            workspace,
+            new_name,
+            copy_allowlist,
+        } => {
+            call(
+                &c,
+                Method::POST,
+                &ws(&workspace, "/clone"),
+                Some(json!({"name": new_name, "copy_allowlist": copy_allowlist})),
+            )
+            .await?
+        }
+        Cmd::Resize {
+            workspace,
+            root_mib,
+            home_mib,
+            cpus,
+            mem_mib,
+        } => {
+            let mut m = serde_json::Map::new();
+            opt(&mut m, "root_mib", root_mib);
+            opt(&mut m, "home_mib", home_mib);
+            opt(&mut m, "cpus", cpus);
+            opt(&mut m, "mem_mib", mem_mib);
+            call(
+                &c,
+                Method::POST,
+                &ws(&workspace, "/resize"),
+                Some(Value::Object(m)),
             )
             .await?
         }

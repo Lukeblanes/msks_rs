@@ -504,6 +504,26 @@ impl Store {
         Ok(())
     }
 
+    /// Disk sizes (either may stay as it is).
+    pub fn set_sizes(&self, id: &str, root_mib: Option<u64>, home_mib: Option<u64>) -> Result<()> {
+        self.db().execute(
+            "UPDATE workspaces SET root_mib = COALESCE(?1, root_mib), home_mib = COALESCE(?2, home_mib), \
+             updated_at = ?3 WHERE id = ?4",
+            params![root_mib, home_mib, now_text(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Topology the next boot reads (either may stay as it is).
+    pub fn set_topology(&self, id: &str, cpus: Option<u32>, mem_mib: Option<u64>) -> Result<()> {
+        self.db().execute(
+            "UPDATE workspaces SET cpus = COALESCE(?1, cpus), mem_mib = COALESCE(?2, mem_mib), \
+             updated_at = ?3 WHERE id = ?4",
+            params![cpus, mem_mib, now_text(), id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_booted_sizes(&self, id: &str, cpus: u32, mem_mib: u64, root_mib: u64) -> Result<()> {
         let v = json!({"cpus": cpus, "mem_mib": mem_mib, "root_mib": root_mib}).to_string();
         self.db().execute(
