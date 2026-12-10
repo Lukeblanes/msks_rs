@@ -1421,12 +1421,14 @@ name = "msks"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "msks-age",
  "rustls",
  "serde_json",
  "tempfile",

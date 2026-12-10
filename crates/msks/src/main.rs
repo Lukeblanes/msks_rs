@@ -4,6 +4,7 @@
 mod client;
 mod egress;
 mod forward;
+mod secret;
 mod ssh;
 
 use anyhow::{Result, bail};
@@ -118,6 +119,9 @@ enum Cmd {
     /// Persistent proxies owned by the daemon.
     #[command(subcommand)]
     Proxy(ProxyCmd),
+    /// Secret placeholders: mint, list, renew, revoke, unlock.
+    #[command(subcommand)]
+    Secret(secret::SecretCmd),
     /// Egress consent: rules, posture, request trail, decider.
     #[command(subcommand)]
     Egress(egress::EgressCmd),
@@ -439,6 +443,9 @@ async fn run(cli: Cli) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
+    if let Cmd::Secret(sc) = cli.cmd {
+        return secret::run(&c, sc).await;
+    }
     if let Cmd::Egress(ec) = cli.cmd {
         return egress::run(&c, ec).await;
     }
@@ -484,6 +491,7 @@ async fn run(cli: Cli) -> Result<()> {
     let out = match cli.cmd {
         Cmd::Events { .. }
         | Cmd::Egress(_)
+        | Cmd::Secret(_)
         | Cmd::Proxy(_)
         | Cmd::Forward { .. }
         | Cmd::Ssh { .. }

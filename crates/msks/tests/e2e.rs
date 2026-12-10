@@ -813,3 +813,206 @@ fn egress_posture_surface() {
     let (ok, out, _) = run(&["egress", "mode", "w1", "allow", "--clear-allow"]);
     assert!(ok && out.contains("\"allow_list\": []"), "{out}");
 }
+
+#[test]
+fn secrets_mint_unlock_revoke() {
+    let d = start();
+    let dir = d.dir.path();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let base = dir.join("b.img");
+    Command::new("qemu-img")
+        .args(["create", "-f", "qcow2"])
+        .arg(&base)
+        .arg("8M")
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("vmlinux"), b"k").unwrap();
+    let key = dir.join("id_ed25519");
+    let o = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let run = |a: &[&str]| msks(&url, None, None, a);
+    let (ok, _, err) = run(&[
+        "create",
+        "w1",
+        "--kernel",
+        dir.join("vmlinux").to_str().unwrap(),
+        "--rootfs",
+        base.to_str().unwrap(),
+        "--ssh-key",
+        dir.join("id_ed25519.pub").to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    std::fs::write(dir.join("tok"), "ghp_realvalue\n").unwrap();
+    let tok = dir.join("tok");
+    let mint = |extra: &[&str]| {
+        let mut a = vec![
+            "secret",
+            "mint",
+            "--name",
+            "GH",
+            "--dest",
+            "api.github.com",
+            "--secret-file",
+            tok.to_str().unwrap(),
+        ];
+        a.extend_from_slice(extra);
+        run(&a)
+    };
+    // validation
+    let (ok, _, err) = run(&[
+        "secret",
+        "mint",
+        "--name",
+        "1bad",
+        "--dest",
+        "a.com",
+        "--secret-file",
+        tok.to_str().unwrap(),
+    ]);
+    assert!(!ok && err.contains("name must be letters"), "{err}");
+    let (ok, _, err) = run(&[
+        "secret",
+        "mint",
+        "--name",
+        "X",
+        "--dest",
+        "Bad Host",
+        "--secret-file",
+        tok.to_str().unwrap(),
+    ]);
+    assert!(!ok && err.contains("must be an exact hostname"), "{err}");
+    let (ok, out, err) = mint(&["--workspace", "w1"]);
+    assert!(ok && out.contains("sentinel: mskssec1_"), "{out}{err}");
+    let (ok, _, err) = mint(&["--workspace", "w1"]);
+    assert!(!ok && err.contains("already has a placeholder"), "{err}");
+    let (ok, out, err) = run(&["secret", "ls"]);
+    // minted values stay warm in the cache until the window ends
+    assert!(
+        ok && out.contains("api.github.com") && out.contains("open"),
+        "{out}{err}"
+    );
+    // the sentinel never appears in listings
+    assert!(!out.contains("mskssec"), "{out}");
+    // the daemon holds ciphertext for the workspace; the client opens it
+    let ukey = key.to_str().unwrap().to_string();
+    let o = Command::new(env!("CARGO_BIN_EXE_msks"))
+        .args(["secret", "unlock", "--json"])
+        .env("MSKSC_URL", &url)
+        .env("MSKSC_IDENTITY_FILE", &ukey)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    // already warm from the mint: nothing is left to unlock
+    assert!(o.status.success(), "{out}");
+    assert!(out.contains("\"unlocked\":[]"), "{out}");
+    let (ok, out, err) = run(&[
+        "secret",
+        "renew",
+        "--name",
+        "GH",
+        "--workspace",
+        "w1",
+        "--ttl",
+        "600",
+    ]);
+    assert!(ok && out.contains("renewed"), "{out}{err}");
+    let (ok, out, err) = run(&["secret", "audit"]);
+    assert!(ok && out.contains("\"mint\""), "{out}{err}");
+    let (ok, out, err) = run(&["secret", "coverage", "w1", "scoped"]);
+    assert!(ok && out.contains("scoped"), "{out}{err}");
+    let (ok, _, err) = run(&["secret", "coverage", "w1", "weird"]);
+    assert!(
+        !ok && err.contains("secret_coverage must be one of"),
+        "{err}"
+    );
+    let (ok, out, _) = run(&["secret", "revoke", "--name", "GH", "--workspace", "w1"]);
+    assert!(ok && out.contains("revoked"), "{out}");
+    let (ok, out, _) = run(&["secret", "ls"]);
+    assert!(ok && !out.contains("api.github.com"), "{out}");
+    // the probe row is seeded at startup only when no placeholder exists, but
+    // here one existed already at mint time; startup ran first, so it exists
+    let (ok, out, err) = run(&["secret", "probe"]);
+    assert!(ok && out.contains("secretprobe.msks"), "{out}{err}");
+}
+
+#[test]
+fn secrets_unlock_after_window() {
+    let d = start_env(&[("MSKSD_SECRET_STORE_UNLOCK_TIMEOUT_S", "2".into())]);
+    let dir = d.dir.path();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let base = dir.join("b.img");
+    Command::new("qemu-img")
+        .args(["create", "-f", "qcow2"])
+        .arg(&base)
+        .arg("8M")
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("vmlinux"), b"k").unwrap();
+    let key = dir.join("id_ed25519");
+    Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .output()
+        .unwrap();
+    let run = |a: &[&str]| msks(&url, None, None, a);
+    let (ok, _, err) = run(&[
+        "create",
+        "w1",
+        "--kernel",
+        dir.join("vmlinux").to_str().unwrap(),
+        "--rootfs",
+        base.to_str().unwrap(),
+        "--ssh-key",
+        dir.join("id_ed25519.pub").to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    std::fs::write(dir.join("tok"), "ghp_realvalue\n").unwrap();
+    let (ok, _, err) = run(&[
+        "secret",
+        "mint",
+        "--name",
+        "GH",
+        "--dest",
+        "api.github.com",
+        "--secret-file",
+        dir.join("tok").to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+    std::thread::sleep(Duration::from_millis(2600));
+    let (_, out, _) = run(&["secret", "ls"]);
+    assert!(out.contains("locked"), "{out}");
+    let unlock = |k: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_msks"))
+            .args(["secret", "unlock", "--json"])
+            .env("MSKSC_URL", &url)
+            .env("MSKSC_IDENTITY_FILE", k)
+            .output()
+            .unwrap()
+    };
+    // a key that is not the recipient leaves the row locked
+    let other = dir.join("other");
+    Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&other)
+        .output()
+        .unwrap();
+    let o = unlock(&other);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success() && out.contains("\"left\":[\"*/GH\"") || out.contains("w1"),
+        "{out}"
+    );
+    assert!(out.contains("\"unlocked\":[]"), "{out}");
+    let o = unlock(&key);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success() && !out.contains("\"unlocked\":[]"),
+        "{out}"
+    );
+    let (_, out, _) = run(&["secret", "ls"]);
+    assert!(out.contains("open"), "{out}");
+}
