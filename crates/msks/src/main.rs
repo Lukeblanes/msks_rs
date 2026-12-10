@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 #[derive(Parser)]
 #[command(name = "msks", version, about = "msks workspace client")]
 struct Cli {
+    /// Act on another user's workspaces (operators only).
+    #[arg(long, global = true)]
+    owner: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -57,10 +60,52 @@ enum Cmd {
     Rm {
         workspace: String,
     },
+    /// Rename a workspace.
+    Rename {
+        workspace: String,
+        new_name: String,
+    },
+    /// Disk usage and pressure report.
+    Storage,
+    /// The image catalog.
+    Image {
+        #[command(subcommand)]
+        cmd: ImageCmd,
+    },
     /// API tokens.
     Tokens {
         #[command(subcommand)]
         cmd: TokenCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCmd {
+    Ls,
+    /// Import an archive readable by the daemon.
+    Import {
+        source: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Set the default image (a ref), or clear it with --clear.
+    Default {
+        reference: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Re-label an image by digest.
+    Rename {
+        digest: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    Rm {
+        digest: String,
     },
 }
 
@@ -76,7 +121,16 @@ enum TokenCmd {
     },
 }
 
+static OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 async fn call(c: &Client, m: Method, path: &str, body: Option<Value>) -> Result<Value> {
+    let path = &match OWNER.get() {
+        Some(o) => {
+            let sep = if path.contains('?') { '&' } else { '?' };
+            format!("{path}{sep}owner={o}")
+        }
+        None => path.to_string(),
+    };
     let (status, v) = c.request(m, path, body).await?;
     if status >= 400 {
         let d = v
@@ -95,6 +149,9 @@ fn opt(m: &mut serde_json::Map<String, Value>, k: &str, v: Option<impl Into<Valu
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    if let Some(o) = cli.owner.clone() {
+        let _ = OWNER.set(o);
+    }
     let c = Client::from_env()?;
     let ws = |w: &str, tail: &str| format!("/api/v1/workspaces/{w}{tail}");
     let out = match cli.cmd {
@@ -139,6 +196,72 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Stop { workspace } => call(&c, Method::POST, &ws(&workspace, "/stop"), None).await?,
         Cmd::Reset { workspace } => call(&c, Method::POST, &ws(&workspace, "/reset"), None).await?,
         Cmd::Rm { workspace } => call(&c, Method::DELETE, &ws(&workspace, ""), None).await?,
+        Cmd::Rename {
+            workspace,
+            new_name,
+        } => {
+            call(
+                &c,
+                Method::POST,
+                &ws(&workspace, "/rename"),
+                Some(json!({"name": new_name})),
+            )
+            .await?
+        }
+        Cmd::Storage => call(&c, Method::GET, "/api/v1/storage", None).await?,
+        Cmd::Image { cmd } => match cmd {
+            ImageCmd::Ls => call(&c, Method::GET, "/api/v1/images", None).await?,
+            ImageCmd::Import {
+                source,
+                name,
+                version,
+            } => {
+                let mut m = serde_json::Map::new();
+                m.insert("source".into(), source.into());
+                opt(&mut m, "name", name);
+                opt(&mut m, "version", version);
+                call(&c, Method::POST, "/api/v1/images", Some(Value::Object(m))).await?
+            }
+            ImageCmd::Default { reference, clear } => {
+                if clear {
+                    call(&c, Method::DELETE, "/api/v1/images/default", None).await?
+                } else {
+                    let r = reference.ok_or_else(|| anyhow::anyhow!("give a ref or --clear"))?;
+                    call(
+                        &c,
+                        Method::POST,
+                        "/api/v1/images/default",
+                        Some(json!({"ref": r})),
+                    )
+                    .await?
+                }
+            }
+            ImageCmd::Rename {
+                digest,
+                name,
+                version,
+            } => {
+                let mut m = serde_json::Map::new();
+                opt(&mut m, "name", name);
+                opt(&mut m, "version", version);
+                call(
+                    &c,
+                    Method::PATCH,
+                    &format!("/api/v1/images/{digest}"),
+                    Some(Value::Object(m)),
+                )
+                .await?
+            }
+            ImageCmd::Rm { digest } => {
+                call(
+                    &c,
+                    Method::DELETE,
+                    &format!("/api/v1/images/{digest}"),
+                    None,
+                )
+                .await?
+            }
+        },
         Cmd::Tokens { cmd } => match cmd {
             TokenCmd::Create { name } => {
                 call(

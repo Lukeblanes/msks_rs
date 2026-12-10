@@ -480,6 +480,22 @@ impl Store {
         }
     }
 
+    pub fn rename_workspace(&self, id: &str, name: &str) -> Result<bool> {
+        let n = self.db().execute(
+            "UPDATE workspaces SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![name, now_text(), id],
+        );
+        match n {
+            Ok(n) => Ok(n > 0),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(StoreError::Conflict)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn set_status(&self, id: &str, status: &str) -> Result<()> {
         self.db().execute(
             "UPDATE workspaces SET status = ?1, updated_at = ?2 WHERE id = ?3",

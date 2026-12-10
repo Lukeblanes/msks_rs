@@ -141,3 +141,62 @@ impl FromRequestParts<Arc<AppState>> for Caller {
         }))
     }
 }
+
+/// The caller plus the request's owner scope (`?owner=<account>`, original
+/// `scoped_caller`): a bypass caller (root or the daemon uid) re-scopes ref
+/// resolution to that account's rows; anyone else passing it gets a 403.
+#[derive(Clone, Copy, Debug)]
+pub struct Scoped(pub Viewer);
+
+fn query_owner(parts: &Parts) -> Option<String> {
+    let q = parts.uri.query()?;
+    q.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == "owner").then(|| v.replace('+', " "))
+    })
+}
+
+fn uid_of_account(name: &str) -> Option<u32> {
+    let c = std::ffi::CString::new(name).ok()?;
+    // SAFETY: getpwnam returns a pointer to static storage or null; we copy the uid at once.
+    let p = unsafe { libc::getpwnam(c.as_ptr()) };
+    if !p.is_null() {
+        return Some(unsafe { (*p).pw_uid });
+    }
+    name.parse()
+        .ok()
+        .filter(|_| name.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl FromRequestParts<Arc<AppState>> for Scoped {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let caller = Caller::from_request_parts(parts, state).await?;
+        let Some(name) = query_owner(parts) else {
+            return Ok(Scoped(caller.viewer()));
+        };
+        if !caller.viewer().sees_all() {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the owner scope is for root; caller uid {} addresses its own workspaces already",
+                    caller.0
+                ),
+            ));
+        }
+        let lookup = tokio::task::spawn_blocking(move || (uid_of_account(&name), name))
+            .await
+            .map_err(ApiError::internal)?;
+        match lookup {
+            (Some(uid), _) => Ok(Scoped(Viewer::Scope(uid))),
+            (None, name) => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("no such user: {name}"),
+            )),
+        }
+    }
+}

@@ -4,6 +4,7 @@
 
 mod api;
 mod auth;
+mod images_api;
 mod server;
 mod tls;
 
@@ -137,7 +138,9 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     if let Some(token) = &server.bootstrap_token {
         store.bootstrap_token(token)?;
     }
+    msks_images::sweep_crash_leftovers(&vmm.state_dir);
     let state = Arc::new(api::AppState {
+        catalog_lock: tokio::sync::Mutex::new(()),
         store,
         driver: LocalCloudHypervisor::new(vmm.clone()),
         vmm,

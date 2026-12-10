@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::auth::Caller;
+use crate::auth::{Caller, Scoped};
 
 pub struct AppState {
     pub store: Store,
@@ -24,6 +24,8 @@ pub struct AppState {
     pub vmm: VmmSettings,
     pub server: ServerSettings,
     pub host_name: String,
+    /// Serializes image imports and renames (the catalog swaps directories).
+    pub catalog_lock: tokio::sync::Mutex<()>,
 }
 
 /// An error answered as `{"detail": ...}` like FastAPI's.
@@ -43,7 +45,7 @@ impl ApiError {
     pub fn internal(e: impl std::fmt::Display) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
-    fn validation(loc: &str, msg: impl Into<String>) -> Self {
+    pub fn validation(loc: &str, msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             detail: json!([{"type": "value_error", "loc": ["body", loc], "msg": msg.into()}]),
@@ -100,11 +102,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/api/v1/workspaces/{id}",
-            get(get_workspace).delete(delete_workspace),
+            get(get_workspace)
+                .delete(delete_workspace)
+                .put(mutate_workspace)
+                .patch(mutate_workspace),
         )
         .route("/api/v1/workspaces/{id}/start", post(start_workspace))
         .route("/api/v1/workspaces/{id}/stop", post(stop_workspace))
         .route("/api/v1/workspaces/{id}/reset", post(reset_workspace))
+        .route("/api/v1/workspaces/{id}/rename", post(rename_workspace))
+        .merge(crate::images_api::routes())
         .with_state(state)
 }
 
@@ -294,19 +301,52 @@ async fn create_workspace(
             return Err(ApiError::new(StatusCode::CONFLICT, "workspace exists"));
         }
     }
-    if b.image.is_some() {
-        return Err(bad(
-            "image references need the image catalog (not implemented yet); pass kernel and rootfs",
-        ));
+    let state_dir = st.vmm.state_dir.clone();
+    let floor = st.vmm.storage_floor_mib;
+    if let Some(msg) =
+        msks_images::storage::floor_refusal(&state_dir, floor, "creating workspaces", 0)
+    {
+        return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, msg));
     }
-    let (kernel, rootfs) = match (&b.kernel, &b.rootfs) {
-        (Some(k), Some(r)) => (k.clone(), r.clone()),
-        (None, None) => {
-            return Err(bad(
-                "no boot artifacts: pass an image, or kernel and rootfs",
-            ));
-        }
-        _ => return Err(bad("kernel and rootfs come together")),
+    if (b.kernel.is_none()) != (b.rootfs.is_none()) {
+        return Err(bad("kernel and rootfs come together"));
+    }
+    let record = {
+        let (image, sd) = (b.image.clone(), state_dir.clone());
+        tokio::task::spawn_blocking(move || match image {
+            Some(r) => match msks_images::resolve(&r, &sd) {
+                Ok(Some(rec)) => Ok(Some(rec)),
+                Ok(None) => Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("{} {r}", msks_images::NO_SUCH_IMAGE),
+                )),
+                Err(e) => Err(bad(e.to_string())),
+            },
+            None => Ok(msks_images::default_image(&sd)),
+        })
+        .await
+        .map_err(ApiError::internal)??
+    };
+    let (kernel, rootfs) = match (&b.kernel, &b.rootfs, &record) {
+        (Some(k), Some(r), _) => (k.clone(), r.clone()),
+        (_, _, Some(rec)) => (
+            rec.kernel.display().to_string(),
+            rec.rootfs.display().to_string(),
+        ),
+        _ => return Err(bad("kernel/rootfs (or image, or a default image) required")),
+    };
+    let initrd = match (&b.initrd, &b.kernel, &record) {
+        (None, None, Some(rec)) => Some(rec.initrd.display().to_string()),
+        (i, _, _) => i.clone(),
+    };
+    let cmdline = match (&b.cmdline, &record) {
+        (Some(c), _) => Some(c.clone()),
+        (None, Some(rec)) => Some(rec.cmdline.clone()),
+        _ => None,
+    };
+    let image_hash = match (&b.rootfs, &record) {
+        (None, Some(rec)) => Some(rec.hash.clone()),
+        _ => None,
     };
     let mode = b.egress_mode.clone().unwrap_or_else(|| "allow".into());
     if !EGRESS_MODES.contains(&mode.as_str()) {
@@ -350,10 +390,10 @@ async fn create_workspace(
     spec.mem_mib = mem_mib as u64;
     spec.root_mib = root_mib as u64;
     spec.home_mib = home_mib as u64;
-    if let Some(c) = &b.cmdline {
+    if let Some(c) = &cmdline {
         spec.cmdline = c.clone();
     }
-    spec.initrd = b.initrd.as_ref().map(PathBuf::from);
+    spec.initrd = initrd.as_ref().map(PathBuf::from);
     if let Err(e) = st.driver.prepare(&spec).await {
         return Err(e.into());
     }
@@ -362,12 +402,12 @@ async fn create_workspace(
         owner_uid: caller.0,
         name: name.clone(),
         kernel,
-        initrd: b.initrd.clone(),
+        initrd: initrd.clone(),
         rootfs,
         cmdline: spec.cmdline.clone(),
         cpus: cpus as u32,
         mem_mib: mem_mib as u64,
-        image_hash: None,
+        image_hash,
         host: Some(st.host_name.clone()),
         root_mib: root_mib as u64,
         home_mib: home_mib as u64,
@@ -378,7 +418,7 @@ async fn create_workspace(
         user_data: b.user_data.clone(),
         ssh_pubkey,
         login_user: b.user.clone(),
-        timezone: None,
+        timezone: host_timezone(),
         mounts: b.mounts.clone(),
     };
     let created = db(&st, move |s| s.create_workspace(&row)).await;
@@ -398,13 +438,22 @@ fn ws_json(w: &Workspace) -> Value {
     v
 }
 
-async fn list_workspaces(State(st): Shared, caller: Caller) -> ApiResult<Json<Vec<Value>>> {
-    let rows = db(&st, move |s| s.list_workspaces(caller.viewer())).await?;
+async fn list_workspaces(State(st): Shared, scope: Scoped) -> ApiResult<Json<Vec<Value>>> {
+    let rows = db(&st, move |s| s.list_workspaces(scope.0)).await?;
+    let sd = st.vmm.state_dir.clone();
+    let images = tokio::task::spawn_blocking(move || msks_images::list_images(&sd))
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Json(
         rows.iter()
             .map(|w| {
                 let mut v = ws_json(w);
-                v["image_ref"] = Value::Null;
+                v["image_ref"] = w
+                    .image_hash
+                    .as_ref()
+                    .and_then(|h| images.iter().find(|i| &i.hash == h))
+                    .map(|i| Value::String(i.reference()))
+                    .unwrap_or(Value::Null);
                 v
             })
             .collect(),
@@ -423,11 +472,63 @@ async fn workspace_or_404(
 
 async fn get_workspace(
     State(st): Shared,
-    caller: Caller,
+    scope: Scoped,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    Ok(Json(ws_json(&workspace_or_404(&st, id, scope.0).await?)))
+}
+
+async fn mutate_workspace(
+    State(st): Shared,
+    scope: Scoped,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let w = workspace_or_404(&st, id, scope.0).await?;
+    Err(ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        format!(
+            "workspaces cannot be modified after create (user_data is create-time; the name \
+             moves through POST /api/v1/workspaces/{id}/rename and sizes and topology through \
+             POST /api/v1/workspaces/{id}/resize); delete the workspace and recreate it to \
+             change anything else",
+            id = w.id
+        ),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+async fn rename_workspace(
+    State(st): Shared,
+    scope: Scoped,
+    Path(id): Path<String>,
+    Json(b): Json<RenameBody>,
+) -> ApiResult<Json<Value>> {
+    if !valid_label(&b.name) {
+        return Err(ApiError::validation(
+            "name",
+            "String should match pattern '^[a-z0-9][a-z0-9-]*$'",
+        ));
+    }
+    let w = workspace_or_404(&st, id, scope.0).await?;
+    if w.name.as_deref() != Some(b.name.as_str()) {
+        let _g = st.catalog_lock.lock().await;
+        let (name, wid, owner) = (b.name.clone(), w.id.clone(), w.owner_uid);
+        let taken = db(&st, move |s| s.create_ref_blocked(&name, owner)).await?;
+        if taken {
+            return Err(ApiError::new(StatusCode::CONFLICT, "workspace exists"));
+        }
+        let name = b.name.clone();
+        let moved = db(&st, move |s| s.rename_workspace(&wid, &name)).await?;
+        if !moved {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "no such workspace"));
+        }
+    }
     Ok(Json(ws_json(
-        &workspace_or_404(&st, id, caller.viewer()).await?,
+        &workspace_or_404(&st, w.id.clone(), scope.0).await?,
     )))
 }
 
@@ -465,10 +566,10 @@ async fn announce(st: &Arc<AppState>, id: &str, status: &str) -> ApiResult<()> {
 
 async fn start_workspace(
     State(st): Shared,
-    caller: Caller,
+    scope: Scoped,
     Path(r): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let w = workspace_or_404(&st, r, caller.viewer()).await?;
+    let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
     announce(&st, &w.id, "starting").await?;
     if let Err(e) = st.driver.launch(&spec_for(&st, &w)).await {
@@ -483,10 +584,10 @@ async fn start_workspace(
 
 async fn stop_workspace(
     State(st): Shared,
-    caller: Caller,
+    scope: Scoped,
     Path(r): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let w = workspace_or_404(&st, r, caller.viewer()).await?;
+    let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
     announce(&st, &w.id, "stopping").await?;
     if let Err(e) = st.driver.shutdown(&w.id, None).await {
@@ -499,10 +600,10 @@ async fn stop_workspace(
 
 async fn reset_workspace(
     State(st): Shared,
-    caller: Caller,
+    scope: Scoped,
     Path(r): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let w = workspace_or_404(&st, r, caller.viewer()).await?;
+    let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
     if st.driver.shutdown(&w.id, None).await.is_err() {
         st.driver.kill(&w.id).await?;
@@ -514,10 +615,10 @@ async fn reset_workspace(
 
 async fn delete_workspace(
     State(st): Shared,
-    caller: Caller,
+    scope: Scoped,
     Path(r): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let w = workspace_or_404(&st, r, caller.viewer()).await?;
+    let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
     if st.driver.shutdown(&w.id, None).await.is_err() {
         st.driver.kill(&w.id).await?;
@@ -526,4 +627,46 @@ async fn delete_workspace(
     let id = w.id.clone();
     db(&st, move |s| s.delete_workspace(&id)).await?;
     Ok(Json(json!({"deleted": w.id})))
+}
+
+/// The host's timezone as a zone name, `None` for UTC or unreadable
+/// (original: `boot.host_timezone`).
+fn host_timezone() -> Option<String> {
+    const UTC: [&str; 15] = [
+        "UTC",
+        "UCT",
+        "Etc/UTC",
+        "Etc/UCT",
+        "Universal",
+        "Zulu",
+        "Etc/Universal",
+        "Etc/Zulu",
+        "GMT",
+        "GMT0",
+        "Greenwich",
+        "Etc/GMT",
+        "Etc/GMT+0",
+        "Etc/GMT-0",
+        "Etc/GMT0",
+    ];
+    fn ok(c: &str) -> Option<String> {
+        let valid = !c.is_empty()
+            && c.split('/').all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || "_+-".contains(ch))
+            });
+        (valid && !UTC.contains(&c)).then(|| c.to_string())
+    }
+    if let Ok(real) = std::fs::canonicalize("/etc/localtime") {
+        for root in ["/usr/share/zoneinfo", "/etc/zoneinfo"] {
+            let base = std::fs::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root));
+            if let Ok(rel) = real.strip_prefix(&base) {
+                return ok(&rel.to_string_lossy());
+            }
+        }
+    }
+    let t = std::fs::read_to_string("/etc/timezone").ok()?;
+    ok(t.lines().next()?.trim())
 }

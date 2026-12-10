@@ -176,3 +176,167 @@ fn tls_with_bearer_tokens() {
     let (ok, _, _) = msks(&url, Some("boot-token"), None, &["ls"]);
     assert!(!ok);
 }
+
+/// Builds a synthetic image archive with the system `tar`.
+fn make_image(dir: &Path, name: &str, version: &str) -> PathBuf {
+    let src = dir.join(format!("src-{name}-{version}"));
+    std::fs::create_dir_all(src.join("layer/boot")).unwrap();
+    std::fs::create_dir_all(src.join("layer/disk")).unwrap();
+    std::fs::write(src.join("layer/boot/vmlinuz"), b"kernel").unwrap();
+    std::fs::write(src.join("layer/boot/initrd.img"), b"initrd").unwrap();
+    let rootfs = src.join("layer/disk/rootfs.ext4");
+    assert!(
+        Command::new("qemu-img")
+            .args(["create", "-f", "raw"])
+            .arg(&rootfs)
+            .arg("8M")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    std::fs::write(
+        src.join("layer/disk/image.json"),
+        serde_json::json!({"schema": 2, "name": name, "version": version,
+            "cmdline": "console=ttyS0 root=/dev/vda rw"})
+        .to_string(),
+    )
+    .unwrap();
+    let tar = |args: &[&str], cwd: &Path| {
+        assert!(
+            Command::new("tar")
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    std::fs::create_dir_all(src.join("outer/l0")).unwrap();
+    tar(
+        &["cf", "../outer/l0/layer.tar", "boot", "disk"],
+        &src.join("layer"),
+    );
+    std::fs::write(
+        src.join("outer/manifest.json"),
+        br#"[{"Layers":["l0/layer.tar"]}]"#,
+    )
+    .unwrap();
+    let out = dir.join(format!("{name}-{version}.tar"));
+    tar(
+        &["cf", out.to_str().unwrap(), "manifest.json", "l0"],
+        &src.join("outer"),
+    );
+    out
+}
+
+#[test]
+fn images_rename_and_errors() {
+    let d = start();
+    let dir = d.dir.path();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let run = |a: &[&str]| msks(&url, None, None, a);
+
+    let img = make_image(dir, "alp", "1.0");
+    let (ok, out, err) = run(&["image", "import", img.to_str().unwrap()]);
+    assert!(ok, "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let hash = v["hash"].as_str().unwrap().to_string();
+    let (_, out, _) = run(&["image", "ls"]);
+    assert!(out.contains("alp"), "{out}");
+
+    // Unknown image: named 404. A bare name resolves.
+    let (ok, _, err) = run(&["create", "w0", "--image", "nope"]);
+    assert!(!ok && err.contains("no such image: nope"), "{err}");
+    let (ok, _, err) = run(&["create", "w1", "--image", "alp"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run(&["create", "w2", "--image", "alp:1.0"]);
+    assert!(ok, "{err}");
+
+    // Default image: a create with no image uses it.
+    let (ok, _, err) = run(&["image", "default", "alp:1.0"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = run(&["create", "w3"]);
+    assert!(ok, "{err}");
+
+    // An image in use cannot be removed.
+    let (ok, _, err) = run(&["image", "rm", &hash]);
+    assert!(!ok && err.contains("409"), "{err}");
+
+    // Rename: 422 on the pattern, 409 on a taken name, ok otherwise.
+    let (ok, _, err) = run(&["rename", "w1", "Bad_Name"]);
+    assert!(!ok && err.contains("422"), "{err}");
+    let (ok, _, err) = run(&["rename", "w1", "w2"]);
+    assert!(!ok && err.contains("409"), "{err}");
+    let (ok, out, err) = run(&["rename", "w1", "renamed"]);
+    assert!(ok && out.contains("renamed"), "{out}{err}");
+    let (ok, _, err) = run(&["info", "w1"]);
+    assert!(!ok && err.contains("404"), "{err}");
+    let (ok, _, _) = run(&["info", "renamed"]);
+    assert!(ok);
+
+    // Storage report answers.
+    let (ok, out, err) = run(&["storage"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("{"), "{out}");
+}
+
+#[test]
+fn put_patch_answer_405() {
+    let d = start();
+    let dir = d.dir.path();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let base = dir.join("b.img");
+    Command::new("qemu-img")
+        .args(["create", "-f", "qcow2"])
+        .arg(&base)
+        .arg("8M")
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("vmlinux"), b"k").unwrap();
+    let (ok, _, err) = msks(
+        &url,
+        None,
+        None,
+        &[
+            "create",
+            "w1",
+            "--kernel",
+            dir.join("vmlinux").to_str().unwrap(),
+            "--rootfs",
+            base.to_str().unwrap(),
+        ],
+    );
+    assert!(ok, "{err}");
+    let (st, body) = http_unix(&dir.join("s.sock"), "PATCH", "/api/v1/workspaces/w1");
+    assert_eq!(st, 405, "{body}");
+    assert!(body.contains("cannot be modified after create"), "{body}");
+    let (st, _) = http_unix(&dir.join("s.sock"), "PUT", "/api/v1/workspaces/zzz");
+    assert_eq!(st, 404);
+    // `?owner=` is for operators; the daemon's own uid is one, and an
+    // unknown user answers 404.
+    let (st, body) = http_unix(
+        &dir.join("s.sock"),
+        "GET",
+        "/api/v1/workspaces?owner=nobodyhere",
+    );
+    assert_eq!(st, 404, "{body}");
+}
+
+/// Minimal HTTP/1.1 over a unix socket (no body).
+fn http_unix(sock: &Path, method: &str, path: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).unwrap();
+    let status = buf.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+    )
+}

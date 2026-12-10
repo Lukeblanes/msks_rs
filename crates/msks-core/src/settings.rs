@@ -71,6 +71,8 @@ pub struct VmmSettings {
     pub mkisofs: String,
     pub root_mib: u64,
     pub home_mib: u64,
+    pub storage_warn_pct: u64,
+    pub storage_floor_mib: u64,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -99,6 +101,8 @@ impl Default for VmmSettings {
             mkisofs: "mkisofs".into(),
             root_mib: 20480,
             home_mib: 20480,
+            storage_warn_pct: 90,
+            storage_floor_mib: 512,
         }
     }
 }
@@ -137,6 +141,14 @@ impl VmmSettings {
             mkisofs: get(env, "MSKSD_MKISOFS", &d.mkisofs),
             root_mib: get_pos_u64(env, "MSKSD_ROOT_MIB", d.root_mib)?,
             home_mib: get_pos_u64(env, "MSKSD_HOME_MIB", d.home_mib)?,
+            storage_warn_pct: {
+                let v = get_pos_u64(env, "MSKSD_STORAGE_WARN_PCT", d.storage_warn_pct)?;
+                if v > 99 {
+                    return Err(format!("MSKSD_STORAGE_WARN_PCT must be 1-99, got {v}"));
+                }
+                v
+            },
+            storage_floor_mib: get_pos_u64(env, "MSKSD_STORAGE_FLOOR_MIB", d.storage_floor_mib)?,
         })
     }
 }
