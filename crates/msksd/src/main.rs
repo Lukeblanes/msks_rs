@@ -12,6 +12,7 @@ mod forward;
 mod images_api;
 mod proxies;
 mod resize;
+mod secrets;
 mod server;
 mod tls;
 mod volumes;
@@ -180,12 +181,17 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
         hub,
         consent,
         proxies: Default::default(),
+        secrets: Arc::new(secrets::SecretState::new(
+            net_settings.secret_unlock_timeout_s,
+        )),
         store,
         driver,
         vmm,
         host_name: hostname(),
         server,
     });
+    secrets::seed_probe(&state).await;
+    secrets::spawn_sweep(&state);
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(path) = state.server.socket.clone() {
         let st = state.clone();

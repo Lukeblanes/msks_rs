@@ -129,6 +129,7 @@ async fn serve(st: Arc<AppState>, caller: Caller, mut socket: WebSocket) {
     let bypass = caller.0 == 0 || caller.0 == msks_store::daemon_uid();
     let sub = st.hub.subscribe((!bypass).then_some(caller.0));
     let client = st.consent.new_client();
+    st.secrets.plain.operator_connected();
     loop {
         tokio::select! {
             frame = sub.next() => {
@@ -146,6 +147,7 @@ async fn serve(st: Arc<AppState>, caller: Caller, mut socket: WebSocket) {
         }
     }
     st.consent.deregister(client);
+    st.secrets.plain.operator_disconnected();
 }
 
 /// `{"type": "egress.decider", "workspace": "<id or name>"}`: this socket now

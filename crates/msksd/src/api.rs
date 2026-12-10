@@ -29,6 +29,7 @@ pub struct AppState {
     pub hub: Arc<crate::events::EventHub>,
     pub consent: Arc<crate::consent::ConsentEngine>,
     pub proxies: crate::proxies::Proxies,
+    pub secrets: Arc<crate::secrets::SecretState>,
 }
 
 /// An error answered as `{"detail": ...}` like FastAPI's.
@@ -120,6 +121,23 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/workspaces",
             post(create_workspace).get(list_workspaces),
+        )
+        .route(
+            "/api/v1/secrets",
+            post(crate::secrets::mint).get(crate::secrets::list),
+        )
+        .route("/api/v1/secrets/audit", get(crate::secrets::audit))
+        .route("/api/v1/secrets/pending", get(crate::secrets::pending))
+        .route("/api/v1/secrets/unlock", post(crate::secrets::unlock))
+        .route(
+            "/api/v1/secrets/{id}",
+            get(crate::secrets::get_one).delete(crate::secrets::revoke),
+        )
+        .route("/api/v1/secrets/{id}/renew", post(crate::secrets::renew))
+        .route("/api/v1/probe", get(crate::secrets::probe))
+        .route(
+            "/api/v1/workspaces/{id}/secret-coverage",
+            axum::routing::put(crate::secrets::set_coverage),
         )
         .route("/api/v1/workspaces/{id}/ssh-key", get(workspace_ssh_key))
         .route(

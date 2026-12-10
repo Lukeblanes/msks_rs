@@ -8,6 +8,79 @@ use std::collections::BTreeMap;
 
 pub const AUDIT_KINDS: [&str; 4] = ["mint", "revoke", "expiry", "unlock"];
 
+pub const SENTINEL_PREFIX: &str = "mskssec1_";
+pub const OWNER_WIDE_SENTINEL_PREFIX: &str = "mskssec2_";
+
+/// A fresh placeholder sentinel: `mskssec2_` for the owner-wide row,
+/// `mskssec1_` for a scoped one, plus 32 random bytes base64url.
+pub fn new_sentinel(owner_wide: bool) -> String {
+    use base64::Engine;
+    let mut b = [0u8; 32];
+    getrandom::fill(&mut b).expect("os randomness");
+    let prefix = if owner_wide {
+        OWNER_WIDE_SENTINEL_PREFIX
+    } else {
+        SENTINEL_PREFIX
+    };
+    format!(
+        "{prefix}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    )
+}
+
+/// The backend ref of a placeholder: `MSKSWS_<owner>_<ws...>_<name>` scoped,
+/// `MSKSDAEMON_<owner>_<name>` owner-wide; non `[A-Za-z0-9_]` become `_`.
+pub fn backend_ref(owner_uid: u32, workspaces: &[String], name: &str) -> String {
+    let mut ws: Vec<&String> = workspaces.iter().collect();
+    ws.sort();
+    ws.dedup();
+    let mut parts = vec![owner_uid.to_string()];
+    parts.extend(ws.iter().map(|w| w.to_string()));
+    parts.push(name.to_string());
+    let prefix = if workspaces.is_empty() {
+        "MSKSDAEMON_"
+    } else {
+        "MSKSWS_"
+    };
+    let body: Vec<String> = parts
+        .iter()
+        .map(|p| {
+            p.chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+                .to_uppercase()
+        })
+        .collect();
+    format!("{prefix}{}", body.join("_"))
+}
+
+/// `^[A-Za-z_][A-Za-z0-9_]*$`
+pub fn valid_name(name: &str) -> bool {
+    let mut c = name.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A destination entry: an exact hostname or a label-anchored `.suffix`.
+pub fn valid_dest(d: &str) -> bool {
+    let d = d.strip_prefix('.').unwrap_or(d);
+    !d.is_empty()
+        && d.split('.').all(|l| {
+            let b = l.as_bytes();
+            !b.is_empty()
+                && b[0] != b'-'
+                && b[b.len() - 1] != b'-'
+                && b.iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        })
+}
+
 /// Canonical stored form of a coverage set: sorted, de-duplicated JSON.
 pub fn coverage_key(workspaces: &[String]) -> String {
     let mut v: Vec<&String> = workspaces.iter().collect();
@@ -452,6 +525,21 @@ mod tests {
         assert_eq!(s.secret_blobs(id).unwrap().len(), 1);
         assert!(s.delete_placeholder(id).unwrap());
         assert!(s.secret_blobs(id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn helpers() {
+        assert!(new_sentinel(false).starts_with("mskssec1_"));
+        assert!(new_sentinel(true).starts_with("mskssec2_"));
+        assert_eq!(new_sentinel(true).len(), 9 + 43);
+        assert_eq!(
+            backend_ref(1000, &["ab-c".into(), "aa".into()], "k"),
+            "MSKSWS_1000_AA_AB_C_K"
+        );
+        assert_eq!(backend_ref(0, &[], "api"), "MSKSDAEMON_0_API");
+        assert!(valid_name("_a1") && !valid_name("1a") && !valid_name(""));
+        assert!(valid_dest("api.example.com") && valid_dest(".example.com"));
+        assert!(!valid_dest("-a.com") && !valid_dest("a..com") && !valid_dest("A.com"));
     }
 
     #[test]

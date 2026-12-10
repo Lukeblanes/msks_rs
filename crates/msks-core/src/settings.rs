@@ -409,6 +409,9 @@ pub struct NetSettings {
     pub conntrack_tool: String,
     pub interceptor_port: u16,
     pub probe_port: u16,
+    /// How long unlocked secret plaintext lives in the daemon (0: while an
+    /// operator websocket is connected).
+    pub secret_unlock_timeout_s: u64,
 }
 
 impl Default for NetSettings {
@@ -431,6 +434,7 @@ impl Default for NetSettings {
             conntrack_tool: "conntrack".into(),
             interceptor_port: 8643,
             probe_port: 8644,
+            secret_unlock_timeout_s: 86400,
         }
     }
 }
@@ -513,6 +517,11 @@ impl NetSettings {
             conntrack_tool: get(env, "MSKSD_CONNTRACK_TOOL", &d.conntrack_tool),
             interceptor_port: get_port(env, "MSKSD_INTERCEPTOR_PORT", d.interceptor_port)?,
             probe_port: get_port(env, "MSKSD_PROBE_PORT", d.probe_port)?,
+            secret_unlock_timeout_s: get_u64(
+                env,
+                "MSKSD_SECRET_STORE_UNLOCK_TIMEOUT_S",
+                d.secret_unlock_timeout_s,
+            )?,
         })
     }
 }
