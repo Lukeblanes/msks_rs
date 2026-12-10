@@ -156,6 +156,9 @@ mod tests {
 
     struct Port(Option<Verdict>, Verdict);
     impl ConsentPort for Port {
+        fn policy(&self, ws: &str) -> msks_core::egress::EgressPolicy {
+            msks_core::egress::EgressPolicy::new(ws, "allow", &[])
+        }
         fn classify(&self, _: &str, _: &str) -> Fut<QueryDecision> {
             Box::pin(async { QueryDecision::Record })
         }

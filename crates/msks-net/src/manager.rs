@@ -5,16 +5,21 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use msks_core::egress::EgressPolicy;
 use msks_core::settings::NetSettings;
 use msks_core::{MicrovmError, Result};
 use tokio::task::JoinHandle;
 
 use crate::alloc;
+use crate::consent::{ConsentPort, DnsGate, Enforcer, Fut};
 use crate::dhcp::{DhcpServer, SERVER_PORT};
 use crate::dns::{DNS_PORT, DnsForwarder, upstream_from_resolv};
+use crate::flows::FlowConsumer;
+use crate::names::Names;
+use crate::nfq::NfQueue;
 use crate::{nft, sock, tools};
 
 /// What the VMM needs and what the services answer with.
@@ -34,6 +39,56 @@ struct Live {
     forwards: tokio_util::sync::CancellationToken,
     /// Remote-proxy ports admitted on the tap's ingress chain.
     remote_ports: Vec<u16>,
+    policy: Arc<RwLock<EgressPolicy>>,
+    names: Arc<Names>,
+    /// NFQUEUE number for this VM (`queue_base` + slice).
+    queue: u16,
+    /// Bound only while the workspace is interactive.
+    nfq: Option<Arc<NfQueue>>,
+    flows: Option<JoinHandle<()>>,
+}
+
+/// Kernel-side effects for one workspace, as the data plane asks for them.
+struct Pins {
+    net: NetSettings,
+    ws: String,
+}
+
+fn log_err(r: Result<()>) {
+    if let Err(e) = r {
+        tracing::warn!("egress consent: {e}");
+    }
+}
+
+impl Enforcer for Pins {
+    fn allow(&self, ip: &str, port: Option<u16>, ttl: f64) -> Fut<()> {
+        let (net, args) = (
+            self.net.clone(),
+            nft::allow_element(&self.ws, ip, port, ttl),
+        );
+        Box::pin(async move { log_err(tools::nft_cmd(&net, &args, "consent allow", false).await) })
+    }
+    fn reject(&self, ip: &str, sport: Option<u16>, port: u16, ttl: f64) -> Fut<()> {
+        let args = match sport {
+            Some(sp) => nft::reject_flow_element(&self.ws, ip, sp, port, ttl),
+            None => nft::reject_element(&self.ws, ip, port, ttl),
+        };
+        let net = self.net.clone();
+        Box::pin(async move { log_err(tools::nft_cmd(&net, &args, "consent reject", false).await) })
+    }
+    fn retract(&self, ip: &str) -> Fut<()> {
+        let args = nft::delete_element(&self.ws, "allows_any", ip);
+        let net = self.net.clone();
+        Box::pin(async move { log_err(tools::nft_cmd(&net, &args, "consent retract", true).await) })
+    }
+}
+
+struct Built {
+    tasks: Vec<JoinHandle<()>>,
+    policy: Arc<RwLock<EgressPolicy>>,
+    names: Arc<Names>,
+    nfq: Option<Arc<NfQueue>>,
+    flows: Option<JoinHandle<()>>,
 }
 
 pub struct NetManager {
@@ -41,6 +96,7 @@ pub struct NetManager {
     state_dir: PathBuf,
     live: Mutex<HashMap<String, Live>>,
     base: tokio::sync::Mutex<bool>,
+    consent: Mutex<Option<Arc<dyn ConsentPort>>>,
 }
 
 fn parse_upstream(s: &str) -> Option<SocketAddrV4> {
@@ -57,7 +113,17 @@ impl NetManager {
             state_dir,
             live: Default::default(),
             base: tokio::sync::Mutex::new(false),
+            consent: Mutex::new(None),
         })
+    }
+
+    /// Wire in the consent engine (needed for static/interactive workspaces).
+    pub fn set_consent(&self, port: Arc<dyn ConsentPort>) {
+        *self.consent.lock().unwrap() = Some(port);
+    }
+
+    fn consent(&self) -> Option<Arc<dyn ConsentPort>> {
+        self.consent.lock().unwrap().clone()
     }
 
     pub fn settings(&self) -> &NetSettings {
@@ -124,9 +190,28 @@ impl NetManager {
             tap_ip: alloc::tap_addr(net),
         };
         tracing::info!(workspace = id, tap = %att.tap, guest = %att.guest_ip, "attaching network");
-        let res = self.bring_up(id, &att, upstream).await;
+        let slice = (u32::from(net) - u32::from(self.settings.pool.addr)) as u64 / 4;
+        let queue = self.settings.queue_base + slice;
+        let port = self.consent();
+        let policy = port
+            .as_ref()
+            .map(|p| p.policy(id))
+            .unwrap_or_else(|| EgressPolicy::new(id, "allow", &[]));
+        if policy.gated() && port.is_none() {
+            return Err(MicrovmError::failed(
+                "egress mode static/interactive needs the consent engine, which is not running",
+            ));
+        }
+        if policy.interactive() && queue > u16::MAX as u64 {
+            return Err(MicrovmError::failed(format!(
+                "NFQUEUE number {queue} exceeds 65535: lower MSKSD_EGRESS_QUEUE_BASE or shrink the pool"
+            )));
+        }
+        let res = self
+            .bring_up(id, &att, upstream, policy, queue as u16, port)
+            .await;
         match res {
-            Ok(tasks) => {
+            Ok(b) => {
                 self.live.lock().unwrap().insert(
                     id.to_string(),
                     Live {
@@ -134,7 +219,12 @@ impl NetManager {
                         remote_ports: Vec::new(),
                         net,
                         att: att.clone(),
-                        tasks,
+                        tasks: b.tasks,
+                        policy: b.policy,
+                        names: b.names,
+                        queue: queue as u16,
+                        nfq: b.nfq,
+                        flows: b.flows,
                     },
                 );
                 Ok(att)
@@ -151,16 +241,32 @@ impl NetManager {
         id: &str,
         att: &Attachment,
         upstream: SocketAddrV4,
-    ) -> Result<Vec<JoinHandle<()>>> {
+        policy: EgressPolicy,
+        queue: u16,
+        port: Option<Arc<dyn ConsentPort>>,
+    ) -> Result<Built> {
         let s = &self.settings;
         tools::create_tap(s, &att.tap, &format!("{}/30", att.tap_ip)).await?;
-        let text = nft::vm_ruleset(
+        // The queue is bound before any rule can send packets to it.
+        let nfq = if policy.interactive() {
+            let q = NfQueue::bind(queue).await.map_err(|e| {
+                MicrovmError::failed(format!("NFQUEUE {queue} bind failed for {id}: {e}"))
+            })?;
+            Some(Arc::new(q))
+        } else {
+            None
+        };
+        let text = nft::vm_ruleset_with(
             id,
             &att.tap,
             &att.guest_ip.to_string(),
             &att.tap_ip.to_string(),
             &s.uplink,
-            &[],
+            &nft::VmShape {
+                policy: Some(policy.clone()),
+                queue: nfq.as_ref().map(|_| queue),
+                remote_ports: Vec::new(),
+            },
         );
         tools::nft_install(
             s,
@@ -185,17 +291,43 @@ impl NetManager {
             netmask: Ipv4Addr::new(255, 255, 255, 252),
             lease_s: s.lease_s as u32,
         };
+        let shared_policy = Arc::new(RwLock::new(policy.clone()));
+        let names = Arc::new(Names::default());
+        let enforcer: Arc<dyn Enforcer> = Arc::new(Pins {
+            net: s.clone(),
+            ws: id.to_string(),
+        });
+        let gate = port.as_ref().map(|p| DnsGate {
+            ws: id.to_string(),
+            port: p.clone(),
+            policy: shared_policy.clone(),
+            names: names.clone(),
+            enforcer: enforcer.clone(),
+        });
+        let flows = match (&nfq, &port) {
+            (Some(q), Some(p)) => {
+                let c = FlowConsumer::new(id, p.clone(), names.clone(), enforcer, true);
+                Some(tokio::spawn(c.run(q.clone())))
+            }
+            _ => None,
+        };
         let dns = Arc::new(DnsForwarder {
             tap_ip: att.tap_ip,
             guest_ip: att.guest_ip,
             upstream,
             timeout: Duration::from_secs_f64(s.dns_timeout_s),
-            gate: None,
+            gate,
         });
-        Ok(vec![
-            tokio::spawn(async move { dhcp.serve(dhcp_sock).await }),
-            tokio::spawn(dns.serve(dns_sock)),
-        ])
+        Ok(Built {
+            tasks: vec![
+                tokio::spawn(async move { dhcp.serve(dhcp_sock).await }),
+                tokio::spawn(dns.serve(dns_sock)),
+            ],
+            policy: shared_policy,
+            names,
+            nfq,
+            flows,
+        })
     }
 
     async fn tear_down(&self, id: &str, tap: &str) -> Result<()> {
@@ -214,7 +346,7 @@ impl NetManager {
         let live = self.live.lock().unwrap().remove(id);
         let Some(l) = live else { return Ok(()) };
         l.forwards.cancel();
-        for t in &l.tasks {
+        for t in l.tasks.iter().chain(l.flows.iter()) {
             t.abort();
         }
         self.tear_down(id, &l.att.tap).await
@@ -267,20 +399,28 @@ impl NetManager {
     /// Swap the tap's admission for exactly `ports` (live remote proxies),
     /// in one nft transaction.
     pub async fn set_remote_ports(&self, id: &str, ports: &[u16]) -> Result<()> {
-        let att = {
+        let (att, policy, queue) = {
             let live = self.live.lock().unwrap();
             match live.get(id) {
-                Some(l) => l.att.clone(),
+                Some(l) => (
+                    l.att.clone(),
+                    l.policy.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                    l.nfq.as_ref().map(|_| l.queue),
+                ),
                 None => return Ok(()),
             }
         };
-        let text = nft::vm_ruleset(
+        let text = nft::vm_ruleset_with(
             id,
             &att.tap,
             &att.guest_ip.to_string(),
             &att.tap_ip.to_string(),
             &self.settings.uplink,
-            ports,
+            &nft::VmShape {
+                policy: Some(policy),
+                queue,
+                remote_ports: ports.to_vec(),
+            },
         );
         tools::nft_replace(
             &self.settings,
@@ -294,6 +434,135 @@ impl NetManager {
             l.remote_ports = ports.to_vec();
         }
         Ok(())
+    }
+
+    /// Switch a live workspace to `policy` in one nft transaction. The queue
+    /// is bound before a chain can reference it and released after the chain
+    /// stops doing so. Consent pins made under the old mode are discarded by
+    /// the table swap.
+    pub async fn apply_policy(&self, id: &str, policy: EgressPolicy) -> Result<()> {
+        let Some((att, queue, ports, shared, had_nfq)) = ({
+            let live = self.live.lock().unwrap();
+            live.get(id).map(|l| {
+                (
+                    l.att.clone(),
+                    l.queue,
+                    l.remote_ports.clone(),
+                    l.policy.clone(),
+                    l.nfq.is_some(),
+                )
+            })
+        }) else {
+            return Ok(());
+        };
+        let port = self.consent();
+        if policy.gated() && port.is_none() {
+            return Err(MicrovmError::failed(
+                "egress mode static/interactive needs the consent engine, which is not running",
+            ));
+        }
+        let mut new_nfq = None;
+        if policy.interactive() && !had_nfq {
+            let q = NfQueue::bind(queue).await.map_err(|e| {
+                MicrovmError::failed(format!("NFQUEUE {queue} bind failed for {id}: {e}"))
+            })?;
+            new_nfq = Some(Arc::new(q));
+        }
+        let using = new_nfq.is_some() || (policy.interactive() && had_nfq);
+        let text = nft::vm_ruleset_with(
+            id,
+            &att.tap,
+            &att.guest_ip.to_string(),
+            &att.tap_ip.to_string(),
+            &self.settings.uplink,
+            &nft::VmShape {
+                policy: Some(policy.clone()),
+                queue: using.then_some(queue),
+                remote_ports: ports,
+            },
+        );
+        tools::nft_replace(
+            &self.settings,
+            &self.state_dir,
+            &alloc::table_name(id),
+            &text,
+            &format!("nft policy for {id}"),
+        )
+        .await?;
+        *shared.write().unwrap_or_else(|p| p.into_inner()) = policy.clone();
+        let mut live = self.live.lock().unwrap();
+        let Some(l) = live.get_mut(id) else {
+            return Ok(());
+        };
+        if let (Some(q), Some(p)) = (new_nfq, port) {
+            let enforcer: Arc<dyn Enforcer> = Arc::new(Pins {
+                net: self.settings.clone(),
+                ws: id.to_string(),
+            });
+            let c = FlowConsumer::new(id, p, l.names.clone(), enforcer, true);
+            l.flows = Some(tokio::spawn(c.run(q.clone())));
+            l.nfq = Some(q);
+        } else if !using {
+            if let Some(f) = l.flows.take() {
+                f.abort();
+            }
+            l.nfq = None;
+        }
+        Ok(())
+    }
+
+    fn pins(&self, id: &str) -> Pins {
+        Pins {
+            net: self.settings.clone(),
+            ws: id.to_string(),
+        }
+    }
+
+    /// Pin a destination as allowed (operator-side decision).
+    pub async fn consent_allow(&self, id: &str, ip: &str, port: Option<u16>, ttl: f64) {
+        self.pins(id).allow(ip, port, ttl).await
+    }
+
+    /// Reject a destination's SYNs for `ttl` seconds.
+    pub async fn consent_reject(&self, id: &str, ip: &str, port: u16, ttl: f64) {
+        self.pins(id).reject(ip, None, port, ttl).await
+    }
+
+    /// Revocation: remove pins for `ip` and cut tracked connections to it.
+    pub async fn clear_consent_dest(&self, id: &str, ip: &str, port: Option<u16>) {
+        let net = &self.settings;
+        let mut cmds = vec![nft::delete_element(id, "allows_any", ip)];
+        if let Some(p) = port {
+            cmds.push(nft::delete_element(
+                id,
+                "allows_port",
+                &format!("{ip} . {p}"),
+            ));
+        }
+        for c in cmds {
+            log_err(tools::nft_cmd(net, &c, "consent clear", true).await);
+        }
+        log_err(tools::conntrack_delete(net, ip, port).await);
+    }
+
+    /// Drop a name's pairings (revocation).
+    pub fn forget_name(&self, id: &str, host: &str) {
+        if let Some(l) = self.live.lock().unwrap().get(id) {
+            l.names.forget(host);
+        }
+    }
+
+    pub fn host_for(&self, id: &str, ip: &str) -> Option<String> {
+        self.live.lock().unwrap().get(id)?.names.host_for(ip)
+    }
+
+    pub fn ips_for(&self, id: &str, host: &str) -> Vec<String> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|l| l.names.ips_for(host))
+            .unwrap_or_default()
     }
 
     pub fn attachment(&self, id: &str) -> Option<Attachment> {

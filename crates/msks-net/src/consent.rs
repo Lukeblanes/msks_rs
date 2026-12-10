@@ -42,6 +42,8 @@ pub enum Verdict {
 
 /// The engine, as seen from the data plane.
 pub trait ConsentPort: Send + Sync {
+    /// The workspace's current enforcement posture (from its row).
+    fn policy(&self, ws: &str) -> EgressPolicy;
     /// Resolver gate for names the allow list does not already cover.
     fn classify(&self, ws: &str, name: &str) -> Fut<QueryDecision>;
     /// A verdict already known for this destination (session memory).
@@ -148,6 +150,9 @@ pub(crate) mod tests {
 
     pub struct FakePort(pub QueryDecision);
     impl ConsentPort for FakePort {
+        fn policy(&self, ws: &str) -> EgressPolicy {
+            EgressPolicy::new(ws, "allow", &[])
+        }
         fn classify(&self, _: &str, _: &str) -> Fut<QueryDecision> {
             let d = self.0.clone();
             Box::pin(async move { d })

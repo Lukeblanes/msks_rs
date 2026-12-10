@@ -155,6 +155,22 @@ pub async fn nft_install(
     nft_apply(net, dir, text, what).await
 }
 
+/// Drop tracked connections to `ip` (and `port`) so a revoked pin stops
+/// working at once. "Nothing matched" is success.
+pub async fn conntrack_delete(net: &NetSettings, ip: &str, port: Option<u16>) -> Result<()> {
+    let p = port.map(|p| p.to_string());
+    let mut args = vec!["-D", "-d", ip];
+    if let Some(p) = &p {
+        args.extend(["-p", "tcp", "--dport", p]);
+    }
+    let what = format!("conntrack delete {ip}");
+    match run(&net.conntrack_tool, &args, &what, Some("0 flow entries")).await {
+        // An empty table or no match both exit non-zero on some builds.
+        Err(e) if e.to_string().contains("0 flow") => Ok(()),
+        r => r,
+    }
+}
+
 /// Run one `nft` invocation (consent element changes). With `absent_ok`, a
 /// missing element, set or table counts as success.
 pub async fn nft_cmd(
