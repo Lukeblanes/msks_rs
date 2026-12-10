@@ -6,6 +6,7 @@ mod egress;
 mod forward;
 mod secret;
 mod ssh;
+mod tui;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -112,6 +113,8 @@ enum Cmd {
     /// Export or import the persistent root overlay (a qcow2 image).
     #[command(subcommand)]
     Root(VolCmd),
+    /// Terminal UI: workspaces, secrets, images, egress.
+    Tui,
     /// Attach to the workspace's serial console (Ctrl-] then q to leave).
     Console {
         workspace: String,
@@ -476,6 +479,9 @@ async fn run(cli: Cli) -> Result<()> {
         let argv = ssh::rsync_argv(&id, &exe, OWNER.get().map(|s| s.as_str()), args)?;
         std::process::exit(ssh::exec(&argv)?);
     }
+    if let Cmd::Tui = &cli.cmd {
+        return tui::run(&c).await;
+    }
     if let Cmd::Console { workspace } = &cli.cmd {
         return forward::console(c, ws(workspace, "/console")).await;
     }
@@ -498,6 +504,7 @@ async fn run(cli: Cli) -> Result<()> {
         | Cmd::Home(_)
         | Cmd::Root(_)
         | Cmd::Rsync { .. }
+        | Cmd::Tui
         | Cmd::Console { .. } => {
             unreachable!()
         }

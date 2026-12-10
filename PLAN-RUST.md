@@ -284,6 +284,8 @@ Orden de trabajo de la fase 7: (1) motor de política común (reglas, comodines,
   módulo NixOS.
 - Comprobación: instalación limpia en Debian.
 
+**Estado fase 10 (hecha, sin probar en terminal real ni contra un demonio vivo):** `msks tui` (`crates/msks/src/tui.rs`, `ratatui` 0.29 + `crossterm`): pestañas Workspaces, Secrets, Images y Egress (reglas del workspace seleccionado en JSON), refresco cada 3 s, `s`/`x` arrancan y paran el workspace, `r` refresca, ←/→/Tab cambian de pestaña, ↑/↓ seleccionan, `q`/Esc salen siempre (un solo foco, sin trampas). Probado: filas por pestaña, navegación (ciclo de pestañas, pestañas vacías, salida) y render con `TestBackend`. No probado: el bucle con terminal real y la API viva. Diferido: panel de decider (consentimiento pendiente: allow/deny interactivo), acciones sobre secretos, crear workspaces, terminales embebidas.
+
 ### Fase 10: TUI
 - `ratatui`: árbol de workspaces, secretos, imágenes, decider. Navegación espacial
   (sin trampas de foco), como exige `AGENTS.md` del original.
