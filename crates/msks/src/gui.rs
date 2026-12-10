@@ -1,14 +1,15 @@
 //! `msks gui` (feature `gui`): a desktop window over the daemon API, built
 //! with iced. Same tabs and rows as the TUI (`crate::tui`), plus the egress
 //! decider: while a workspace is selected the window registers as its
-//! decider and shows held requests above the tabs.
+//! decider and shows held requests above the tabs. The Secrets tab mints,
+//! renews and revokes placeholders.
 
 use crate::client::Client;
 use crate::tui::{TABS, rows_from_json};
 use futures_util::StreamExt;
 use hyper::Method;
 use iced::futures::SinkExt;
-use iced::widget::{Column, button, row, scrollable, text};
+use iced::widget::{Column, button, checkbox, row, scrollable, text, text_input};
 use iced::{Element, Subscription, Task};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -31,6 +32,28 @@ const VERDICTS: [(&str, &str, &str); 4] = [
     ("Deny", "deny", "once"),
 ];
 
+/// The mint form on the Secrets tab.
+#[derive(Debug, Clone, Default)]
+pub struct MintForm {
+    name: String,
+    /// Destinations, comma or space separated.
+    dests: String,
+    value: String,
+    /// Seconds; empty = no expiry.
+    ttl: String,
+    /// Cover only the selected workspace instead of all of the owner's.
+    scoped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Field {
+    Name,
+    Dests,
+    Value,
+    Ttl,
+    RenewTtl,
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Tab(usize),
@@ -43,6 +66,107 @@ pub enum Msg {
     Resolved(String),
     Decide(String, &'static str, &'static str),
     DeciderErr(String),
+    Edit(Field, String),
+    Scoped(bool),
+    Mint,
+    Minted(Result<(String, String), String>),
+    CopySentinel,
+    Renew,
+    Revoke,
+    RevokeConfirmed,
+    RevokeCancel,
+}
+
+/// The mint request body, or what is missing.
+fn mint_body(f: &MintForm, ws: Option<&str>) -> Result<Value, String> {
+    let name = f.name.trim();
+    if name.is_empty() {
+        return Err("mint: name is empty".into());
+    }
+    let dests: Vec<&str> = f
+        .dests
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .collect();
+    if dests.is_empty() {
+        return Err("mint: at least one destination".into());
+    }
+    if f.value.trim().is_empty() {
+        return Err("mint: value is empty".into());
+    }
+    let mut b = json!({"name": name, "dests": dests, "value": f.value});
+    if !f.ttl.trim().is_empty() {
+        match f.ttl.trim().parse::<u64>() {
+            Ok(t) if t > 0 => b["ttl_s"] = json!(t),
+            _ => return Err("mint: TTL must be a whole number of seconds".into()),
+        }
+    }
+    if f.scoped {
+        let ws = ws.ok_or("mint: select a workspace on the Workspaces tab first")?;
+        b["workspaces"] = json!([ws]);
+    }
+    Ok(b)
+}
+
+/// Secrets tab rows: scope/name, dests, expiry, lock state, id (last).
+fn secret_rows(v: &Value) -> Vec<Vec<String>> {
+    let strs = |a: &Value| -> Vec<String> {
+        a.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let ws = strs(&r["workspaces"]);
+            let scope = if ws.is_empty() {
+                "*".into()
+            } else {
+                ws.join(",")
+            };
+            vec![
+                format!("{scope}/{}", r["name"].as_str().unwrap_or("?")),
+                strs(&r["dests"]).join(","),
+                match r["expires_at"].as_str() {
+                    Some(e) => format!("expires {}", e.get(..19).unwrap_or(e)),
+                    None => "no expiry".into(),
+                },
+                if r["locked"] == true {
+                    "locked"
+                } else {
+                    "open"
+                }
+                .into(),
+                r["id"].to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// One API call whose outcome is a status line.
+fn call_task(
+    c: Arc<Client>,
+    m: Method,
+    path: String,
+    body: Option<Value>,
+    what: String,
+) -> Task<Msg> {
+    Task::perform(
+        async move {
+            match c.request(m, &path, body).await {
+                Ok((st, _)) if st < 400 => Ok(format!("{what} ok")),
+                Ok((st, v)) => Err(format!("{what}: {st} {}", v["detail"])),
+                Err(e) => Err(format!("{what}: {e}")),
+            }
+        },
+        Msg::Done,
+    )
 }
 
 pub struct Gui {
@@ -58,6 +182,13 @@ pub struct Gui {
     /// `status` holds a load error, which the next good load clears. An
     /// action's result (ok or error) stays until the next action.
     status_err: bool,
+    mint: MintForm,
+    /// The last minted sentinel; shown once, until the tab changes.
+    sentinel: Option<String>,
+    /// The picked secret by id (rows reorder on refresh).
+    secret: Option<String>,
+    renew_ttl: String,
+    confirm_revoke: bool,
 }
 
 /// An `/events` frame as a decider message, if it is one.
@@ -135,6 +266,8 @@ async fn load(c: Arc<Client>, tab: usize, path: String) -> Msg {
                 .lines()
                 .map(|l| vec![l.to_string()])
                 .collect()
+        } else if tab == 1 {
+            secret_rows(&v)
         } else {
             rows_from_json(tab, &v)
         }),
@@ -155,6 +288,11 @@ impl Gui {
             held: vec![],
             status: String::new(),
             status_err: false,
+            mint: MintForm::default(),
+            sentinel: None,
+            secret: None,
+            renew_ttl: "3600".into(),
+            confirm_revoke: false,
         };
         let t = g.refresh();
         (g, t)
@@ -179,6 +317,9 @@ impl Gui {
                     String::new()
                 };
                 self.status_err = false;
+                self.sentinel = None;
+                self.secret = None;
+                self.confirm_revoke = false;
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -186,6 +327,11 @@ impl Gui {
                 match r {
                     Ok(rows) => {
                         self.rows = rows;
+                        // A secret that expired or was revoked elsewhere.
+                        if t == 1 && !self.rows.iter().any(|r| r.last() == self.secret.as_ref()) {
+                            self.secret = None;
+                            self.confirm_revoke = false;
+                        }
                         if self.status_err {
                             self.status.clear();
                             self.status_err = false;
@@ -209,24 +355,18 @@ impl Gui {
                     }
                     self.ws = ws;
                 }
+                if self.tab == 1 {
+                    self.secret = self.rows.get(i).and_then(|r| r.last().cloned());
+                    self.confirm_revoke = false;
+                }
                 Task::none()
             }
             Msg::Act(verb) => {
                 let Some(id) = self.ws.clone() else {
                     return Task::none();
                 };
-                let c = self.c.clone();
-                Task::perform(
-                    async move {
-                        let p = format!("/api/v1/workspaces/{id}/{verb}");
-                        match c.request(Method::POST, &p, None).await {
-                            Ok((st, _)) if st < 400 => Ok(format!("{verb} ok")),
-                            Ok((st, v)) => Err(format!("{verb}: {st} {}", v["detail"])),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    },
-                    Msg::Done,
-                )
+                let p = format!("/api/v1/workspaces/{id}/{verb}");
+                call_task(self.c.clone(), Method::POST, p, None, verb.into())
             }
             Msg::Done(r) => {
                 self.status_err = false;
@@ -253,19 +393,105 @@ impl Gui {
                     return Task::none();
                 };
                 self.held.retain(|h| h.id != rid);
+                let p = format!("/api/v1/workspaces/{ws}/egress/requests/{rid}");
+                let body = json!({"decision": decision, "duration": duration});
+                let what = format!("{decision} {duration}");
+                call_task(self.c.clone(), Method::POST, p, Some(body), what)
+            }
+            Msg::Edit(f, v) => {
+                *match f {
+                    Field::Name => &mut self.mint.name,
+                    Field::Dests => &mut self.mint.dests,
+                    Field::Value => &mut self.mint.value,
+                    Field::Ttl => &mut self.mint.ttl,
+                    Field::RenewTtl => &mut self.renew_ttl,
+                } = v;
+                Task::none()
+            }
+            Msg::Scoped(b) => {
+                self.mint.scoped = b;
+                Task::none()
+            }
+            Msg::Mint => {
+                let body = match mint_body(&self.mint, self.ws.as_deref()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.status = e;
+                        self.status_err = false;
+                        return Task::none();
+                    }
+                };
                 let c = self.c.clone();
                 Task::perform(
                     async move {
-                        let p = format!("/api/v1/workspaces/{ws}/egress/requests/{rid}");
-                        let body = json!({"decision": decision, "duration": duration});
-                        match c.request(Method::POST, &p, Some(body)).await {
-                            Ok((st, _)) if st < 400 => Ok(format!("{decision} {duration}")),
-                            Ok((st, v)) => Err(format!("{decision}: {st} {}", v["detail"])),
-                            Err(e) => Err(e.to_string()),
+                        match c.request(Method::POST, "/api/v1/secrets", Some(body)).await {
+                            Ok((st, v)) if st < 400 => Ok((
+                                v["name"].as_str().unwrap_or("").to_string(),
+                                v["sentinel"].as_str().unwrap_or("").to_string(),
+                            )),
+                            Ok((st, v)) => Err(format!("mint: {st} {}", v["detail"])),
+                            Err(e) => Err(format!("mint: {e}")),
                         }
                     },
-                    Msg::Done,
+                    Msg::Minted,
                 )
+            }
+            Msg::Minted(r) => {
+                self.status_err = false;
+                match r {
+                    Ok((name, sentinel)) => {
+                        // The value leaves the window as soon as it is stored.
+                        self.mint = MintForm {
+                            scoped: self.mint.scoped,
+                            ..Default::default()
+                        };
+                        self.status = format!("minted {name}; the sentinel is shown once");
+                        self.sentinel = Some(sentinel);
+                    }
+                    Err(e) => self.status = e,
+                }
+                self.refresh()
+            }
+            Msg::CopySentinel => match &self.sentinel {
+                Some(s) => iced::clipboard::write(s.clone()),
+                None => Task::none(),
+            },
+            Msg::Renew => {
+                let Some(id) = self.secret.clone() else {
+                    return Task::none();
+                };
+                let ttl = match self.renew_ttl.trim().parse::<u64>() {
+                    Ok(t) if t > 0 => t,
+                    _ => {
+                        self.status = "renew: TTL must be a whole number of seconds".into();
+                        self.status_err = false;
+                        return Task::none();
+                    }
+                };
+                let p = format!("/api/v1/secrets/{id}/renew");
+                call_task(
+                    self.c.clone(),
+                    Method::POST,
+                    p,
+                    Some(json!({"ttl_s": ttl})),
+                    "renew".into(),
+                )
+            }
+            Msg::Revoke => {
+                self.confirm_revoke = self.secret.is_some();
+                Task::none()
+            }
+            Msg::RevokeCancel => {
+                self.confirm_revoke = false;
+                Task::none()
+            }
+            Msg::RevokeConfirmed => {
+                self.confirm_revoke = false;
+                let Some(id) = self.secret.take() else {
+                    return Task::none();
+                };
+                let p = format!("/api/v1/secrets/{id}");
+                call_task(self.c.clone(), Method::DELETE, p, None, "revoke".into())
             }
         }
     }
@@ -298,8 +524,13 @@ impl Gui {
             }
         }
         for (i, r) in self.rows.iter().enumerate().filter(|_| self.tab != 3) {
-            let line = r.join("   ");
-            let line = if self.sel == Some(i) {
+            let line = r[..r.len() - usize::from(self.tab == 1)].join("   ");
+            let picked = if self.tab == 1 {
+                self.secret.is_some() && r.last() == self.secret.as_ref()
+            } else {
+                self.sel == Some(i)
+            };
+            let line = if picked {
                 format!("> {line}")
             } else {
                 format!("  {line}")
@@ -312,11 +543,72 @@ impl Gui {
                 .push(button("Start").on_press(Msg::Act("start")))
                 .push(button("Stop").on_press(Msg::Act("stop")));
         }
+        let mut secrets = Column::new().spacing(6);
+        if self.tab == 1 {
+            let picked = self.secret.is_some();
+            actions = if self.confirm_revoke {
+                actions
+                    .push(text("Revoke the selected placeholder?"))
+                    .push(button("Yes, revoke").on_press(Msg::RevokeConfirmed))
+                    .push(button("Cancel").on_press(Msg::RevokeCancel))
+            } else {
+                actions
+                    .push(
+                        text_input("seconds", &self.renew_ttl)
+                            .on_input(|v| Msg::Edit(Field::RenewTtl, v))
+                            .width(100),
+                    )
+                    .push(button("Renew").on_press_maybe(picked.then_some(Msg::Renew)))
+                    .push(button("Revoke").on_press_maybe(picked.then_some(Msg::Revoke)))
+            };
+            let f = &self.mint;
+            let scope = match &self.ws {
+                Some(w) => format!("Only workspace {w}"),
+                None => "Only the selected workspace (none selected)".into(),
+            };
+            secrets = secrets
+                .push(text("Mint a placeholder"))
+                .push(
+                    row![
+                        text_input("NAME", &f.name).on_input(|v| Msg::Edit(Field::Name, v)),
+                        text_input("api.example.com, .example.org", &f.dests)
+                            .on_input(|v| Msg::Edit(Field::Dests, v)),
+                        text_input("TTL s (empty: none)", &f.ttl)
+                            .on_input(|v| Msg::Edit(Field::Ttl, v))
+                            .width(160),
+                    ]
+                    .spacing(6),
+                )
+                .push(
+                    row![
+                        text_input("secret value", &f.value)
+                            .secure(true)
+                            .on_input(|v| Msg::Edit(Field::Value, v))
+                            .on_submit(Msg::Mint),
+                        checkbox(scope, f.scoped).on_toggle(Msg::Scoped),
+                        button("Mint").on_press(Msg::Mint),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                );
+            if let Some(snt) = &self.sentinel {
+                secrets = secrets.push(
+                    row![
+                        text("sentinel:"),
+                        text(snt).font(iced::Font::MONOSPACE),
+                        button("Copy").on_press(Msg::CopySentinel),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+        }
         Column::new()
             .push_maybe((!self.held.is_empty()).then_some(held))
             .push(tabs)
             .push(scrollable(list).height(iced::Length::Fill))
             .push(actions)
+            .push_maybe((self.tab == 1).then_some(secrets))
             .push(text(&self.status))
             .spacing(8)
             .padding(10)
@@ -449,5 +741,127 @@ mod tests {
         let _ = g.update(Msg::Done(Err("start: 503 already running".into())));
         let _ = g.update(Msg::Loaded(0, Ok(vec![])));
         assert_eq!(g.status, "start: 503 already running");
+    }
+
+    fn form(name: &str, dests: &str, value: &str, ttl: &str, scoped: bool) -> MintForm {
+        MintForm {
+            name: name.into(),
+            dests: dests.into(),
+            value: value.into(),
+            ttl: ttl.into(),
+            scoped,
+        }
+    }
+
+    #[test]
+    fn mint_body_checks_and_shapes_the_request() {
+        let b = mint_body(
+            &form(" GH ", "api.github.com, .github.io", "v", "", false),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            b,
+            json!({"name": "GH", "dests": ["api.github.com", ".github.io"], "value": "v"})
+        );
+        let b = mint_body(&form("GH", "a.com", "v", "60", true), Some("w1")).unwrap();
+        assert_eq!(
+            (b["ttl_s"].clone(), b["workspaces"].clone()),
+            (json!(60), json!(["w1"]))
+        );
+        for (f, ws, err) in [
+            (form("", "a.com", "v", "", false), None, "name"),
+            (form("GH", " , ", "v", "", false), None, "destination"),
+            (form("GH", "a.com", "  ", "", false), None, "value"),
+            (form("GH", "a.com", "v", "0", false), None, "TTL"),
+            (form("GH", "a.com", "v", "1h", false), None, "TTL"),
+            (
+                form("GH", "a.com", "v", "", true),
+                None,
+                "select a workspace",
+            ),
+        ] {
+            let e = mint_body(&f, ws).unwrap_err();
+            assert!(e.contains(err), "{e}");
+        }
+    }
+
+    #[test]
+    fn secret_rows_carry_the_id_last() {
+        let v = json!([
+            {"id": 2, "name": "GH", "workspaces": [], "dests": ["api.github.com"],
+             "expires_at": "2026-12-10T16:22:10.683763", "locked": false},
+            {"id": 3, "name": "K", "workspaces": ["w1"], "dests": ["a", "b"],
+             "expires_at": null, "locked": true},
+        ]);
+        assert_eq!(
+            secret_rows(&v),
+            vec![
+                vec![
+                    "*/GH",
+                    "api.github.com",
+                    "expires 2026-12-10T16:22:10",
+                    "open",
+                    "2"
+                ],
+                vec!["w1/K", "a,b", "no expiry", "locked", "3"],
+            ]
+        );
+    }
+
+    #[test]
+    fn secret_pick_follows_the_id_and_revoke_asks_first() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let row = |id: &str| {
+            vec![
+                "*/n".to_string(),
+                "d".into(),
+                "no expiry".into(),
+                "open".into(),
+                id.into(),
+            ]
+        };
+        let _ = g.update(Msg::Tab(1));
+        let _ = g.update(Msg::Revoke);
+        assert!(!g.confirm_revoke, "nothing picked");
+        let _ = g.update(Msg::Loaded(1, Ok(vec![row("2"), row("3")])));
+        let _ = g.update(Msg::Select(1));
+        assert_eq!(g.secret.as_deref(), Some("3"));
+        // A refresh that reorders rows keeps the same secret.
+        let _ = g.update(Msg::Loaded(1, Ok(vec![row("3"), row("2")])));
+        assert_eq!(g.secret.as_deref(), Some("3"));
+        // Gone from the list (expired, revoked elsewhere): unpicked.
+        let _ = g.update(Msg::Revoke);
+        let _ = g.update(Msg::Loaded(1, Ok(vec![row("2")])));
+        assert!(g.secret.is_none() && !g.confirm_revoke);
+        let _ = g.update(Msg::Loaded(1, Ok(vec![row("2"), row("3")])));
+        let _ = g.update(Msg::Select(1));
+        let _ = g.update(Msg::Revoke);
+        assert!(g.confirm_revoke);
+        let _ = g.update(Msg::RevokeCancel);
+        assert!(!g.confirm_revoke);
+        assert_eq!(g.secret.as_deref(), Some("3"));
+        let _ = g.update(Msg::Revoke);
+        let _ = g.update(Msg::RevokeConfirmed);
+        assert!(!g.confirm_revoke && g.secret.is_none());
+    }
+
+    #[test]
+    fn minting_clears_the_value_and_shows_the_sentinel_until_tab_change() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let _ = g.update(Msg::Tab(1));
+        g.mint = form("GH", "a.com", "ghp_x", "60", true);
+        let _ = g.update(Msg::Minted(Ok(("GH".into(), "mskssec2_abc".into()))));
+        assert_eq!((g.mint.value.as_str(), g.mint.name.as_str()), ("", ""));
+        assert!(g.mint.scoped, "the scope choice is kept");
+        assert_eq!(g.sentinel.as_deref(), Some("mskssec2_abc"));
+        let _ = g.update(Msg::Tab(0));
+        assert!(g.sentinel.is_none());
+        // A failed mint keeps what was typed.
+        let _ = g.update(Msg::Tab(1));
+        g.mint = form("GH", "a.com", "ghp_x", "", false);
+        let _ = g.update(Msg::Minted(Err("mint: 422 no key".into())));
+        assert_eq!(g.mint.value, "ghp_x");
+        assert_eq!(g.status, "mint: 422 no key");
     }
 }
