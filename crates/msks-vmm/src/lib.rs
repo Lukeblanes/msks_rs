@@ -4,6 +4,7 @@ pub mod artifacts;
 pub mod chapi;
 pub mod config;
 pub mod driver;
+pub mod fsproc;
 pub mod paths;
 pub mod procs;
 pub mod seed;

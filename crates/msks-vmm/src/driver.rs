@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use crate::artifacts::ensure_artifacts;
 use crate::chapi::CloudHypervisorApi;
-use crate::config::{NetAttachment, disk_entries, map_ch_state, vm_config};
+use crate::config::{FsDevice, NetAttachment, disk_entries, map_ch_state, vm_config};
 use crate::paths::{self, MAX_SOCKET_PATH};
 use crate::procs;
 
@@ -122,9 +122,18 @@ impl LocalCloudHypervisor {
             }
             _ => None,
         };
+        let fs = match self.start_shares(spec, &dir).await {
+            Ok(f) => f,
+            Err(e) => {
+                crate::fsproc::stop_shares(&dir).await;
+                self.net_detach(id).await;
+                return Err(e);
+            }
+        };
         let mut child = match self.spawn(&sock, &paths::log_file(&self.settings.state_dir, id)) {
             Ok(c) => c,
             Err(e) => {
+                crate::fsproc::stop_shares(&dir).await;
                 self.net_detach(id).await;
                 return Err(e);
             }
@@ -137,10 +146,11 @@ impl LocalCloudHypervisor {
             )?;
         }
         let r = self
-            .configure_and_boot(spec, &mut child, &sock, &console, nic.as_ref())
+            .configure_and_boot(spec, &mut child, &sock, &console, nic.as_ref(), &fs)
             .await;
         if let Err(e) = r {
             let _ = child.kill().await;
+            crate::fsproc::stop_shares(&dir).await;
             self.net_detach(id).await;
             let _ = std::fs::remove_file(paths::pid_file(&self.settings.state_dir, id));
             let tail = log_tail(&paths::log_file(&self.settings.state_dir, id), 400);
@@ -151,6 +161,25 @@ impl LocalCloudHypervisor {
         }
         self.children.lock().unwrap().insert(id.clone(), child);
         Ok(())
+    }
+
+    /// One virtiofsd per mount; stale ones from an earlier run go first.
+    async fn start_shares(&self, spec: &VmSpec, dir: &Path) -> Result<Vec<FsDevice>> {
+        crate::fsproc::stop_shares(dir).await;
+        if spec.mounts.is_empty() {
+            return Ok(vec![]);
+        }
+        crate::fsproc::check_version(&self.settings).await?;
+        let uid = crate::fsproc::guest_uid(spec.login_user.as_deref());
+        let mut devices = vec![];
+        for m in &spec.mounts {
+            let sock = crate::fsproc::start_share(&self.settings, dir, m, uid).await?;
+            devices.push(FsDevice {
+                tag: msks_core::mounts::mount_tag(m),
+                socket: sock.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(devices)
     }
 
     fn spawn(&self, sock: &Path, log: &Path) -> Result<Child> {
@@ -189,6 +218,7 @@ impl LocalCloudHypervisor {
         sock: &Path,
         console: &Path,
         nic: Option<&NetAttachment>,
+        fs: &[FsDevice],
     ) -> Result<()> {
         let deadline =
             Instant::now() + Duration::from_secs_f64(self.settings.socket_wait_timeout_s);
@@ -211,7 +241,7 @@ impl LocalCloudHypervisor {
         }
         let api = CloudHypervisorApi::new(sock, self.settings.request_timeout_s);
         let disks = disk_entries(&self.settings.state_dir, &spec.workspace_id);
-        let cfg = vm_config(spec, disks, Some(console), nic, &[], self.settings.nested);
+        let cfg = vm_config(spec, disks, Some(console), nic, fs, self.settings.nested);
         api.create(&cfg).await?;
         api.boot().await
     }
@@ -373,6 +403,7 @@ impl LocalCloudHypervisor {
 
     async fn clear_runtime(&self, id: &str) {
         self.net_detach(id).await;
+        crate::fsproc::stop_shares(&paths::vm_dir(&self.settings.state_dir, id)).await;
         for p in [
             self.sock(id),
             paths::console_socket(&self.settings.state_dir, id),
