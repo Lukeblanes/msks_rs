@@ -221,7 +221,7 @@ struct Listener {
 }
 
 pub struct Llm {
-    models: Vec<Model>,
+    models: std::sync::RwLock<Arc<Vec<Model>>>,
     port: u16,
     net: Option<Arc<NetManager>>,
     tls: Arc<rustls::ClientConfig>,
@@ -253,7 +253,7 @@ fn json_error(shape: Shape, status: u16, kind: &str, msg: &str) -> Response<Body
 impl Llm {
     pub fn new(models: Vec<Model>, port: u16, net: Option<Arc<NetManager>>) -> Arc<Self> {
         Arc::new(Self {
-            models,
+            models: std::sync::RwLock::new(Arc::new(models)),
             port,
             net,
             tls: crate::interceptor::client_config(&[]),
@@ -262,24 +262,35 @@ impl Llm {
     }
 
     pub fn enabled(&self) -> bool {
-        !self.models.is_empty()
+        !self.models().is_empty()
+    }
+
+    fn models(&self) -> Arc<Vec<Model>> {
+        self.models.read().unwrap().clone()
+    }
+
+    /// Replace the model list (SIGHUP reload).
+    pub fn set_models(&self, models: Vec<Model>) {
+        *self.models.write().unwrap() = Arc::new(models);
     }
 
     fn passthrough(&self) -> bool {
-        self.models.len() == 1 && self.models[0].name == "*"
+        let m = self.models();
+        m.len() == 1 && m[0].name == "*"
     }
 
     /// The entry for a requested model name: by name, else the first.
-    fn pick(&self, name: &str) -> &Model {
-        self.models
-            .iter()
+    fn pick(&self, name: &str) -> Model {
+        let ms = self.models();
+        ms.iter()
             .find(|m| m.name == name)
-            .unwrap_or(&self.models[0])
+            .unwrap_or(&ms[0])
+            .clone()
     }
 
     /// Keep one listener per attached workspace, on its tap.
     pub fn spawn(self: &Arc<Self>) {
-        if !self.enabled() || self.net.is_none() {
+        if self.net.is_none() {
             return;
         }
         let me = self.clone();
@@ -293,7 +304,7 @@ impl Llm {
 
     async fn reconcile(self: &Arc<Self>) {
         let Some(net) = &self.net else { return };
-        let attached = net.attached();
+        let attached = if self.enabled() { net.attached() } else { Vec::new() };
         let mut ls = self.listeners.lock().unwrap();
         ls.retain(|ws, l| {
             let keep = attached.iter().any(|(w, a, _)| w == ws && a.tap_ip == l.ip);
@@ -359,10 +370,10 @@ impl Llm {
 
     async fn models_list(&self) -> Response<Body> {
         if self.passthrough() {
-            let m = &self.models[0];
+            let m = self.models()[0].clone();
             return match self
                 .send(
-                    m,
+                    &m,
                     Method::GET,
                     "/models",
                     Bytes::new(),
@@ -376,7 +387,7 @@ impl Llm {
             };
         }
         let data: Vec<Value> = self
-            .models
+            .models()
             .iter()
             .map(|m| json!({"id": m.name, "object": "model", "created": 0, "owned_by": m.provider}))
             .collect();
@@ -405,7 +416,11 @@ impl Llm {
             Err(_) => return json_error(shape, 400, "invalid_request_error", "body must be JSON"),
         };
         let asked = body_json["model"].as_str().unwrap_or("").to_string();
+        if !self.enabled() {
+            return json_error(shape, 404, "not_found_error", "no models configured");
+        }
         let m = self.pick(&asked);
+        let m = &m;
         if !self.passthrough() {
             if m.anthropic() != (shape == Shape::Anthropic) {
                 let msg = if m.anthropic() {
@@ -543,6 +558,15 @@ mod tests {
             ("x/y".into(), "http://h:8000".into(), "".into())
         );
         assert_eq!(split_entry("a/b"), ("a/b".into(), "".into(), "".into()));
+    }
+
+    #[test]
+    fn set_models_swaps_the_list() {
+        let llm = Llm::new(Vec::new(), 0, None);
+        assert!(!llm.enabled());
+        llm.set_models(parse_models("openai/a::k").unwrap());
+        assert!(llm.enabled());
+        assert_eq!(llm.pick("zzz").name, "a");
     }
 
     #[test]

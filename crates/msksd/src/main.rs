@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     let settings = VmmSettings::from_env(&env).map_err(anyhow::Error::msg)?;
     let action = match cli.command {
-        None | Some(Cmd::Serve) => return serve(&env).await,
+        None | Some(Cmd::Serve) => return serve(&env, cli.config.clone()).await,
         Some(Cmd::Doctor) => std::process::exit(host::run_doctor(&env)?),
         Some(Cmd::Setup {
             root,
@@ -199,7 +199,7 @@ async fn console(driver: &LocalCloudHypervisor, id: &str) -> Result<()> {
     tokio::select! { r = up => r, r = down => r }
 }
 
-async fn serve(env: &msks_core::settings::Env) -> Result<()> {
+async fn serve(env: &msks_core::settings::Env, cli_config: Option<String>) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -261,7 +261,9 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     interceptor.spawn();
     let models = llm::parse_models(env.get("MSKSD_LLM_MODELS").map_or("", |s| s.as_str()))
         .map_err(anyhow::Error::msg)?;
-    llm::Llm::new(models, net_settings.llm_port, state.driver.net().cloned()).spawn();
+    let llm = llm::Llm::new(models, net_settings.llm_port, state.driver.net().cloned());
+    llm.spawn();
+    spawn_reload(llm.clone(), cli_config.clone());
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(path) = state.server.socket.clone() {
         let st = state.clone();
@@ -279,6 +281,29 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
         _ = tokio::signal::ctrl_c() => { tracing::info!("shutting down"); }
     }
     Ok(())
+}
+
+/// SIGHUP re-reads the config and swaps the LLM model list.
+fn spawn_reload(llm: Arc<llm::Llm>, cfg: Option<String>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut hup) = signal(SignalKind::hangup()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let env = layered_env(&ConfigSource::from_arg(cfg.as_deref()), &live_env());
+            let models = env.map_err(|e| e.to_string()).and_then(|env| {
+                llm::parse_models(env.get("MSKSD_LLM_MODELS").map_or("", |s| s.as_str()))
+            });
+            match models {
+                Ok(m) => {
+                    tracing::info!("SIGHUP: {} LLM model entries", m.len());
+                    llm.set_models(m);
+                }
+                Err(e) => tracing::warn!("SIGHUP: config not applied: {e}"),
+            }
+        }
+    });
 }
 
 fn hostname() -> String {
