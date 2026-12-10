@@ -50,6 +50,17 @@ pub struct VmSpec {
     pub egress: bool,
     #[serde(default)]
     pub name: Option<String>,
+    /// The operator's cloud-init payload (create-time, immutable).
+    #[serde(default)]
+    pub user_data: Option<String>,
+    /// The workspace identity's public key line.
+    #[serde(default)]
+    pub ssh_pubkey: Option<String>,
+    #[serde(default)]
+    pub login_user: Option<String>,
+    /// The host's zone name captured at create.
+    #[serde(default)]
+    pub timezone: Option<String>,
 }
 
 fn d_cpus() -> u32 {
@@ -79,6 +90,10 @@ impl VmSpec {
             home_mib: d_disk(),
             egress: true,
             name: None,
+            user_data: None,
+            ssh_pubkey: None,
+            login_user: None,
+            timezone: None,
         }
     }
 }

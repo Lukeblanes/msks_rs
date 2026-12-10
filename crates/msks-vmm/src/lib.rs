@@ -6,5 +6,6 @@ pub mod config;
 pub mod driver;
 pub mod paths;
 pub mod procs;
+pub mod seed;
 
 pub use driver::LocalCloudHypervisor;

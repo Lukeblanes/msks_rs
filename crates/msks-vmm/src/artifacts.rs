@@ -155,5 +155,6 @@ pub async fn ensure_artifacts(spec: &VmSpec, settings: &VmmSettings) -> Result<(
     if !home.is_file() {
         create_home_volume(&home, spec, settings).await?;
     }
+    crate::seed::ensure_seed(spec, settings, "").await?;
     Ok(())
 }
