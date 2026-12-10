@@ -49,6 +49,20 @@ enum Cmd {
         /// Login user to provision in the guest.
         #[arg(long)]
         user: Option<String>,
+        /// A host share, HOST_PATH:GUEST_PATH[:ro|rw]; repeatable.
+        #[arg(long = "share")]
+        shares: Vec<String>,
+    },
+    /// Share a host path into a workspace (applies at the next start).
+    Mount {
+        workspace: String,
+        /// HOST_PATH:GUEST_PATH[:ro|rw]
+        spec: String,
+    },
+    /// Stop sharing a host path with a workspace.
+    Umount {
+        workspace: String,
+        host: String,
     },
     /// List workspaces.
     Ls,
@@ -171,6 +185,67 @@ async fn call(c: &Client, m: Method, path: &str, body: Option<Value>) -> Result<
     Ok(v)
 }
 
+fn expand_home(p: &str) -> String {
+    match (p.strip_prefix('~'), std::env::var("HOME")) {
+        (Some(rest), Ok(h)) if rest.is_empty() || rest.starts_with('/') => format!("{h}{rest}"),
+        _ => p.to_string(),
+    }
+}
+
+/// `HOST_PATH:GUEST_PATH[:ro|rw]` as a mounts entry.
+fn mount_spec(spec: &str) -> Result<Value> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    let (host, guest, mode) = match parts.as_slice() {
+        [h, g] => (*h, *g, None),
+        [h, g, m] => (*h, *g, Some(*m)),
+        _ => anyhow::bail!("a mount is HOST_PATH:GUEST_PATH[:ro|rw], got {spec:?}"),
+    };
+    let mut m = json!({"host": expand_home(host), "guest": guest});
+    if let Some(mode) = mode {
+        m["mode"] = mode.into();
+    }
+    Ok(m)
+}
+
+fn mounts_of(row: &Value) -> Vec<Value> {
+    row["mounts"].as_array().cloned().unwrap_or_default()
+}
+
+async fn mounts_post(c: &Client, path: &str, list: Vec<Value>) -> Result<Value> {
+    call(c, Method::POST, path, Some(json!({"mounts": list}))).await
+}
+
+fn mounts_line(row: &Value) -> String {
+    let label = row["name"].as_str().or(row["id"].as_str()).unwrap_or("-");
+    let mounts = mounts_of(row);
+    if mounts.is_empty() {
+        return format!("{label} mounts nothing");
+    }
+    let shown: Vec<String> = mounts
+        .iter()
+        .map(|m| {
+            format!(
+                "{}:{}:{}",
+                m["host"].as_str().unwrap_or("?"),
+                m["guest"].as_str().unwrap_or("?"),
+                m["mode"].as_str().unwrap_or("rw")
+            )
+        })
+        .collect();
+    let mut line = format!("{label} mounts {}", shown.join(", "));
+    for i in row["mount_issues"].as_array().into_iter().flatten() {
+        line.push_str(&format!(
+            "\n  skipped {}: {}",
+            i["host"].as_str().unwrap_or("?"),
+            i["detail"].as_str().unwrap_or("")
+        ));
+    }
+    if row["mounts_pending"].as_bool() == Some(true) {
+        line.push_str(" (next start)");
+    }
+    line
+}
+
 fn opt(m: &mut serde_json::Map<String, Value>, k: &str, v: Option<impl Into<Value>>) {
     if let Some(v) = v {
         m.insert(k.into(), v.into());
@@ -197,8 +272,13 @@ async fn run(cli: Cli) -> Result<()> {
             user_data_file,
             ssh_key,
             user,
+            shares,
         } => {
             let mut m = serde_json::Map::new();
+            if !shares.is_empty() {
+                let list: Result<Vec<Value>> = shares.iter().map(|s| mount_spec(s)).collect();
+                m.insert("mounts".into(), Value::Array(list?));
+            }
             m.insert("name".into(), name.into());
             if let Some(f) = user_data_file {
                 m.insert("user_data".into(), std::fs::read_to_string(&f)?.into());
@@ -225,6 +305,34 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(Value::Object(m)),
             )
             .await?
+        }
+        Cmd::Mount { workspace, spec } => {
+            let row = call(&c, Method::GET, &ws(&workspace, ""), None).await?;
+            let mut list = mounts_of(&row);
+            list.push(mount_spec(&spec)?);
+            let fresh = mounts_post(&c, &ws(&workspace, "/mounts"), list).await?;
+            println!("{}", mounts_line(&fresh));
+            return Ok(());
+        }
+        Cmd::Umount { workspace, host } => {
+            let row = call(&c, Method::GET, &ws(&workspace, ""), None).await?;
+            let wanted = expand_home(&host);
+            if !wanted.starts_with('/') {
+                anyhow::bail!("umount takes a host path (~ expands)");
+            }
+            let wanted = wanted.trim_end_matches('/').to_string();
+            let list = mounts_of(&row);
+            let kept: Vec<Value> = list
+                .iter()
+                .filter(|m| m["host"].as_str() != Some(wanted.as_str()))
+                .cloned()
+                .collect();
+            if kept.len() == list.len() {
+                anyhow::bail!("workspace {workspace} mounts no {host:?}");
+            }
+            let fresh = mounts_post(&c, &ws(&workspace, "/mounts"), kept).await?;
+            println!("{}", mounts_line(&fresh));
+            return Ok(());
         }
         Cmd::Ls => {
             let v = call(&c, Method::GET, "/api/v1/workspaces", None).await?;

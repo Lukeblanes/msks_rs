@@ -190,7 +190,7 @@ pub async fn clone_workspace(
         },
     };
     match db(&st, move |s| s.create_workspace(&row)).await {
-        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&w))).into_response()),
+        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response()),
         Err(e) => {
             for (_, d) in &pairs {
                 let _ = std::fs::remove_file(d);

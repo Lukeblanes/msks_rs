@@ -226,7 +226,7 @@ pub async fn resize_workspace(
     let (id, cu, mu) = (w.id.clone(), cpus.map(|v| v as u32), mem.map(|v| v as u64));
     db(&st, move |s| s.set_topology(&id, cu, mu)).await?;
     let updated = workspace_or_404(&st, w.id.clone(), scope.0).await?;
-    let mut v = ws_json(&updated);
+    let mut v = ws_json(&st, &updated);
     v["changes"] = json!(moved);
     Ok(Json(v).into_response())
 }

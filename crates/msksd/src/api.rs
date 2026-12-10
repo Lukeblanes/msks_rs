@@ -107,6 +107,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .put(mutate_workspace)
                 .patch(mutate_workspace),
         )
+        .route("/api/v1/workspaces/{id}/mounts", post(set_mounts))
         .route("/api/v1/workspaces/{id}/start", post(start_workspace))
         .route("/api/v1/workspaces/{id}/stop", post(stop_workspace))
         .route("/api/v1/workspaces/{id}/reset", post(reset_workspace))
@@ -407,7 +408,12 @@ async fn create_workspace(
         }
         None => None,
     };
+    let checked = match &b.mounts {
+        Some(raw) => checked_mounts(&st, raw)?,
+        None => vec![],
+    };
     let mut spec = VmSpec::new(&id, PathBuf::from(&kernel), PathBuf::from(&rootfs));
+    spec.mounts = checked.clone();
     spec.cpus = cpus as u32;
     spec.mem_mib = mem_mib as u64;
     spec.root_mib = root_mib as u64;
@@ -446,11 +452,11 @@ async fn create_workspace(
         ssh_pubkey,
         login_user: b.user.clone(),
         timezone: host_timezone(),
-        mounts: b.mounts.clone(),
+        mounts: (!checked.is_empty()).then(|| mounts_value(&checked)),
     };
     let created = db(&st, move |s| s.create_workspace(&row)).await;
     match created {
-        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&w))).into_response()),
+        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response()),
         Err(e) => {
             // The row never landed: do not leave its artifacts behind.
             let _ = st.driver.cleanup(&id).await;
@@ -459,10 +465,80 @@ async fn create_workspace(
     }
 }
 
-pub(crate) fn ws_json(w: &Workspace) -> Value {
+pub(crate) fn ws_json(st: &AppState, w: &Workspace) -> Value {
     let mut v = serde_json::to_value(w).unwrap_or(Value::Null);
-    v["mount_issues"] = json!([]);
+    v["mount_issues"] = Value::Array(mount_plan(st, w).issues.iter().map(|i| i.row()).collect());
     v
+}
+
+/// The row's mounts split into attachable and skipped, derived afresh
+/// against the live gates (a malformed stored value reads as no mounts).
+pub(crate) fn mount_plan(st: &AppState, w: &Workspace) -> msks_core::mounts::MountPlan {
+    let mounts = msks_core::mounts::parse_mounts(&w.mounts).unwrap_or_default();
+    msks_core::mounts::plan_mounts(
+        &st.vmm.mount_host_roots,
+        &mounts,
+        w.owner_uid,
+        msks_store::daemon_uid(),
+    )
+}
+
+/// A set request's mounts: parsed, row-validated, and through the host
+/// gates, so nothing lands on the row to fail at boot.
+fn checked_mounts(st: &AppState, raw: &Value) -> ApiResult<Vec<msks_core::mounts::MountSpec>> {
+    use msks_core::mounts as m;
+    // The wire's absent fields arrive as null; the parser takes absent keys.
+    let cleaned = match raw {
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|e| match e {
+                    Value::Object(o) => Value::Object(
+                        o.iter()
+                            .filter(|(_, v)| !v.is_null())
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    if cleaned.as_array().is_some_and(|a| a.len() > 64) {
+        return Err(ApiError::validation(
+            "mounts",
+            "List should have at most 64 items after validation, not more",
+        ));
+    }
+    let mounts = m::parse_mounts(&cleaned).map_err(bad)?;
+    m::validate_mounts(&mounts).map_err(bad)?;
+    for mount in &mounts {
+        m::check_host_share(&st.vmm.mount_host_roots, &mount.host).map_err(bad)?;
+    }
+    Ok(mounts)
+}
+
+fn mounts_value(mounts: &[msks_core::mounts::MountSpec]) -> Value {
+    serde_json::to_value(mounts).unwrap_or(Value::Null)
+}
+
+#[derive(Deserialize)]
+struct MountsSetBody {
+    mounts: Value,
+}
+
+async fn set_mounts(
+    State(st): Shared,
+    scope: Scoped,
+    Path(r): Path<String>,
+    Json(b): Json<MountsSetBody>,
+) -> ApiResult<Json<Value>> {
+    let w = workspace_or_404(&st, r, scope.0).await?;
+    let mounts = checked_mounts(&st, &b.mounts)?;
+    let (id, v) = (w.id.clone(), mounts_value(&mounts));
+    db(&st, move |s| s.set_mounts(&id, &v)).await?;
+    let fresh = workspace_or_404(&st, w.id.clone(), scope.0).await?;
+    Ok(Json(ws_json(&st, &fresh)))
 }
 
 async fn list_workspaces(State(st): Shared, scope: Scoped) -> ApiResult<Json<Vec<Value>>> {
@@ -474,7 +550,7 @@ async fn list_workspaces(State(st): Shared, scope: Scoped) -> ApiResult<Json<Vec
     Ok(Json(
         rows.iter()
             .map(|w| {
-                let mut v = ws_json(w);
+                let mut v = ws_json(&st, w);
                 v["image_ref"] = w
                     .image_hash
                     .as_ref()
@@ -502,7 +578,10 @@ async fn get_workspace(
     scope: Scoped,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(ws_json(&workspace_or_404(&st, id, scope.0).await?)))
+    Ok(Json(ws_json(
+        &st,
+        &workspace_or_404(&st, id, scope.0).await?,
+    )))
 }
 
 async fn mutate_workspace(
@@ -554,9 +633,8 @@ async fn rename_workspace(
             return Err(ApiError::new(StatusCode::NOT_FOUND, "no such workspace"));
         }
     }
-    Ok(Json(ws_json(
-        &workspace_or_404(&st, w.id.clone(), scope.0).await?,
-    )))
+    let fresh = workspace_or_404(&st, w.id.clone(), scope.0).await?;
+    Ok(Json(ws_json(&st, &fresh)))
 }
 
 pub(crate) fn host_mismatch(st: &AppState, w: &Workspace) -> ApiResult<()> {
@@ -586,7 +664,8 @@ fn spec_for(st: &AppState, w: &Workspace) -> VmSpec {
     spec.ssh_pubkey = w.ssh_pubkey.clone();
     spec.login_user = w.login_user.clone();
     spec.timezone = w.timezone.clone();
-    let _ = st;
+    spec.mounts = mount_plan(st, w).attach;
+    spec.seed_epoch = w.seed_epoch;
     spec
 }
 
@@ -603,10 +682,30 @@ async fn start_workspace(
     let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
     announce(&st, &w.id, "starting").await?;
-    if let Err(e) = st.driver.launch(&spec_for(&st, &w)).await {
+    let plan = mount_plan(&st, &w);
+    for issue in &plan.issues {
+        tracing::warn!(
+            "workspace {}: {}: {} -> {}: {}",
+            w.id,
+            issue.event(),
+            issue.mount.host,
+            issue.mount.guest,
+            issue.detail
+        );
+    }
+    let spec = spec_for(&st, &w);
+    // The bump goes ahead of the bake: a bump the bake never reaches
+    // over-counts harmlessly; a bake the row never recorded does not.
+    if msks_vmm::seed::seed_bake_pending(&spec, &st.vmm) {
+        let id = w.id.clone();
+        db(&st, move |s| s.bump_seed_epoch(&id)).await?;
+    }
+    if let Err(e) = st.driver.launch(&spec).await {
         announce(&st, &w.id, &w.status).await?;
         return Err(e.into());
     }
+    let (id, attached) = (w.id.clone(), mounts_value(&spec.mounts));
+    db(&st, move |s| s.set_attached_mounts(&id, &attached)).await?;
     let (id, cpus, mem, root) = (w.id.clone(), w.cpus, w.mem_mib, w.root_mib);
     db(&st, move |s| s.set_booted_sizes(&id, cpus, mem, root)).await?;
     announce(&st, &w.id, "running").await?;

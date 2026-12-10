@@ -533,6 +533,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_mounts(&self, id: &str, mounts: &Value) -> Result<()> {
+        let text = mounts
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|_| mounts.to_string());
+        self.db().execute(
+            "UPDATE workspaces SET mounts = ?1 WHERE id = ?2",
+            params![text, id],
+        )?;
+        Ok(())
+    }
+
+    /// One bump per seed bake or renewal, so a returning mount set gets a
+    /// fresh instance id.
+    pub fn bump_seed_epoch(&self, id: &str) -> Result<()> {
+        self.db().execute(
+            "UPDATE workspaces SET seed_epoch = seed_epoch + 1 WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_attached_mounts(&self, id: &str, mounts: &Value) -> Result<()> {
         self.db().execute(
             "UPDATE workspaces SET attached_mounts = ?1 WHERE id = ?2",

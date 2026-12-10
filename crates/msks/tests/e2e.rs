@@ -24,6 +24,10 @@ impl Drop for Daemon {
 }
 
 fn start() -> Daemon {
+    start_env(&[])
+}
+
+fn start_env(extra: &[(&str, String)]) -> Daemon {
     let dir = tempfile::tempdir().unwrap();
     // A free port, probed then released; tests run in parallel in one process.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -32,7 +36,11 @@ fn start() -> Daemon {
         .unwrap()
         .port();
     let d = dir.path();
-    let child = Command::new(bin("msksd"))
+    let mut cmd = Command::new(bin("msksd"));
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let child = cmd
         .arg("serve")
         .env("MSKSD_STATE_DIR", d)
         .env("MSKSD_SOCKET", d.join("s.sock"))
@@ -453,4 +461,116 @@ fn http_unix(sock: &Path, method: &str, path: &str) -> (u16, String) {
         status,
         buf.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
     )
+}
+
+#[test]
+fn host_mounts_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("shares");
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::create_dir_all(root.join("more")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+    // A virtiofsd that reports a good version and then idles.
+    let fake = tmp.path().join("virtiofsd");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'virtiofsd 1.13.0'; exit 0; }\nsleep 60\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let d = start_env(&[
+        (
+            "MSKSD_MOUNT_HOST_ROOTS",
+            format!("[\"{}\"]", root.display()),
+        ),
+        ("MSKSD_VIRTIOFSD", fake.display().to_string()),
+    ]);
+    let dir = d.dir.path();
+    let base = dir.join("base.img");
+    Command::new("qemu-img")
+        .args(["create", "-f", "qcow2"])
+        .arg(&base)
+        .arg("64M")
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("vmlinux"), b"k").unwrap();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let run = |a: &[&str]| msks(&url, None, None, a);
+    let kernel = dir.join("vmlinux");
+    let data = root.join("data");
+    let share = format!("{}:/mnt/data:ro", data.display());
+    let (ok, out, err) = run(&[
+        "create",
+        "w1",
+        "--kernel",
+        kernel.to_str().unwrap(),
+        "--rootfs",
+        base.to_str().unwrap(),
+        "--share",
+        &share,
+    ]);
+    assert!(ok, "{err}");
+    let row: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let id = row["id"].as_str().unwrap().to_string();
+    assert_eq!(row["mounts"][0]["guest"], "/mnt/data");
+    assert_eq!(row["mounts"][0]["mode"], "ro");
+    assert_eq!(row["mount_issues"], serde_json::json!([]));
+
+    // Refusals: outside the roots, shadowing, forbidden guest root.
+    let outside = format!("{}:/mnt/x", tmp.path().join("outside").display());
+    let (ok, _, err) = run(&["mount", "w1", &outside]);
+    assert!(
+        !ok && err.contains("outside the allowed host-share roots"),
+        "{err}"
+    );
+    let nested = format!("{}:/mnt/data/sub", root.join("more").display());
+    let (ok, _, err) = run(&["mount", "w1", &nested]);
+    assert!(!ok && err.contains("shadows"), "{err}");
+    let home = format!("{}:/home/x", root.join("more").display());
+    let (ok, _, err) = run(&["mount", "w1", &home]);
+    assert!(!ok && err.contains("/home"), "{err}");
+
+    let more = format!("{}:/mnt/more", root.join("more").display());
+    let (ok, out, err) = run(&["mount", "w1", &more]);
+    assert!(ok && out.contains("(next start)"), "{out}{err}");
+    let (ok, out, _) = run(&["umount", "w1", root.join("more").to_str().unwrap()]);
+    assert!(
+        ok && out.contains("/mnt/data") && !out.contains("/mnt/more"),
+        "{out}"
+    );
+    let (ok, _, err) = run(&["umount", "w1", root.join("more").to_str().unwrap()]);
+    assert!(!ok && err.contains("mounts no"), "{err}");
+
+    // Start: one virtiofsd, its socket, the seed marker.
+    let (ok, out, err) = run(&["start", "w1"]);
+    assert!(ok && out.contains("running"), "{out}{err}");
+    let vm = dir.join("vms").join(&id);
+    let socks: Vec<_> = std::fs::read_dir(&vm)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("fs-hs-"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(socks.iter().any(|n| n.ends_with(".sock")), "{socks:?}");
+    assert!(vm.join("seed-mounts.sha").is_file());
+    let (_, out, _) = run(&["info", "w1"]);
+    let row: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(row["mounts_pending"], false, "{out}");
+    let (_, _, _) = run(&["stop", "w1"]);
+    let left = std::fs::read_dir(&vm).unwrap().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        n.starts_with("fs-hs-") && !n.ends_with(".log")
+    });
+    assert!(!left, "share sockets or pidfiles remain after stop");
+
+    // A root that vanishes reads as a skipped mount; the start goes on.
+    std::fs::remove_dir_all(&data).unwrap();
+    let (_, out, _) = run(&["info", "w1"]);
+    let row: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(row["mount_issues"][0]["kind"], "skipped", "{out}");
+    let (ok, out, err) = run(&["start", "w1"]);
+    assert!(ok && out.contains("running"), "{out}{err}");
+    let (ok, _, _) = run(&["stop", "w1"]);
+    assert!(ok);
 }
