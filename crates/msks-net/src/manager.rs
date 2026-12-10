@@ -270,6 +270,7 @@ impl NetManager {
                 queue: nfq.as_ref().map(|_| queue),
                 remote_ports: Vec::new(),
                 intercept: None,
+                llm: s.llm(),
             },
         );
         tools::nft_install(
@@ -426,6 +427,7 @@ impl NetManager {
                 queue,
                 remote_ports: ports.to_vec(),
                 intercept,
+                llm: self.settings.llm(),
             },
         );
         tools::nft_replace(
@@ -487,6 +489,7 @@ impl NetManager {
                 queue: using.then_some(queue),
                 remote_ports: ports,
                 intercept,
+                llm: self.settings.llm(),
             },
         );
         tools::nft_replace(
@@ -545,6 +548,7 @@ impl NetManager {
                 queue,
                 remote_ports: ports,
                 intercept: port,
+                llm: self.settings.llm(),
             },
         );
         tools::nft_replace(

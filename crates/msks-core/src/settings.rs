@@ -78,6 +78,8 @@ pub struct VmmSettings {
     pub home_mib: u64,
     pub storage_warn_pct: u64,
     pub storage_floor_mib: u64,
+    /// The LLM proxy's port when models are configured (rides the seed).
+    pub llm_port: Option<u16>,
 }
 
 fn default_state_dir() -> PathBuf {
@@ -110,6 +112,7 @@ impl Default for VmmSettings {
             home_mib: 20480,
             storage_warn_pct: 90,
             storage_floor_mib: 512,
+            llm_port: None,
         }
     }
 }
@@ -169,6 +172,11 @@ impl VmmSettings {
                 v
             },
             storage_floor_mib: get_pos_u64(env, "MSKSD_STORAGE_FLOOR_MIB", d.storage_floor_mib)?,
+            llm_port: if get(env, "MSKSD_LLM_MODELS", "").trim().is_empty() {
+                None
+            } else {
+                Some(get_port(env, "MSKSD_LLM_PORT", 8770)?)
+            },
         })
     }
 }
@@ -415,6 +423,16 @@ pub struct NetSettings {
     /// sbx-style HTTP deny rules (`MSKSD_HTTP_DENY`, `;`-separated):
     /// `[METHOD ]host[/path][?query]`, `*` one label/segment, `**` anything.
     pub http_deny: Vec<String>,
+    /// The LLM proxy's per-tap port (`MSKSD_LLM_PORT`) and whether any model
+    /// is configured (no models: no surface, nothing binds, nothing admitted).
+    pub llm_port: u16,
+    pub llm_enabled: bool,
+}
+
+impl NetSettings {
+    pub fn llm(&self) -> Option<u16> {
+        self.llm_enabled.then_some(self.llm_port)
+    }
 }
 
 impl Default for NetSettings {
@@ -439,6 +457,8 @@ impl Default for NetSettings {
             probe_port: 8644,
             secret_unlock_timeout_s: 86400,
             http_deny: Vec::new(),
+            llm_port: 8770,
+            llm_enabled: false,
         }
     }
 }
@@ -526,6 +546,8 @@ impl NetSettings {
                 "MSKSD_SECRET_STORE_UNLOCK_TIMEOUT_S",
                 d.secret_unlock_timeout_s,
             )?,
+            llm_port: get_port(env, "MSKSD_LLM_PORT", d.llm_port)?,
+            llm_enabled: !get(env, "MSKSD_LLM_MODELS", "").trim().is_empty(),
             http_deny: get(env, "MSKSD_HTTP_DENY", "")
                 .split(';')
                 .map(str::trim)

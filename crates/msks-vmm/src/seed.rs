@@ -306,7 +306,28 @@ fn seed_extra(spec: &VmSpec, settings: &VmmSettings, with_prune: bool) -> String
         mounts::mounts_seed_block(&spec.mounts)
     };
     out.push_str(&interceptor_ca_block(&settings.state_dir));
+    out.push_str(&llm_block(settings.llm_port));
     out
+}
+
+/// `/etc/profile.d/msks-llm.sh`: where the workspace's LLM proxy listens (the
+/// DHCP gateway, i.e. the tap address) and a placeholder key for clients that
+/// refuse an empty one. Empty when no models are configured.
+pub fn llm_block(port: Option<u16>) -> String {
+    let Some(port) = port else {
+        return String::new();
+    };
+    format!(
+        r#"# msks: the LLM proxy environment.
+mkdir -p /etc/profile.d
+cat > /etc/profile.d/msks-llm.sh <<'MSKS_LLM_EOF'
+_msks_gw=$(ip route show default 2>/dev/null | awk '{{print $3; exit}}')
+export MSKSWS_BASE_URL="http://${{_msks_gw:-host.msks}}:{port}/v1"
+export MSKSWS_API_KEY=msks-local-proxy
+unset _msks_gw
+MSKS_LLM_EOF
+"#
+    )
 }
 
 /// The interceptor CA the guest must trust so the proxy can swap secrets in
@@ -623,5 +644,12 @@ mod tests {
             b.contains("AAAA") && b.contains("SSL_CERT_FILE") && b.contains("NODE_EXTRA_CA_CERTS")
         );
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn llm_block_only_with_models() {
+        assert_eq!(llm_block(None), "");
+        let b = llm_block(Some(8770));
+        assert!(b.contains(":8770/v1") && b.contains("MSKSWS_API_KEY"));
     }
 }

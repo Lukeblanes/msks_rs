@@ -11,6 +11,7 @@ mod events;
 mod forward;
 mod images_api;
 mod interceptor;
+mod llm;
 mod proxies;
 mod resize;
 mod secrets;
@@ -205,6 +206,9 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     secrets::seed_probe(&state).await;
     secrets::spawn_sweep(&state);
     interceptor.spawn();
+    let models = llm::parse_models(env.get("MSKSD_LLM_MODELS").map_or("", |s| s.as_str()))
+        .map_err(anyhow::Error::msg)?;
+    llm::Llm::new(models, net_settings.llm_port, state.driver.net().cloned()).spawn();
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(path) = state.server.socket.clone() {
         let st = state.clone();

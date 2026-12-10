@@ -95,6 +95,8 @@ pub struct VmShape {
     pub remote_ports: Vec<u16>,
     /// The interceptor's per-tap listener port while the workspace is armed.
     pub intercept: Option<u16>,
+    /// The LLM proxy's per-tap listener port (always admitted when set).
+    pub llm: Option<u16>,
 }
 
 /// Ports the interceptor owns while armed.
@@ -186,6 +188,13 @@ pub fn vm_ruleset_with(
             intercept_input_accept(tap, guest_ip, tap_ip, port),
         ),
         None => Default::default(),
+    };
+    let widen = match shape.llm {
+        Some(p) => format!(
+            "{widen}{}",
+            intercept_input_accept(tap, guest_ip, tap_ip, p)
+        ),
+        None => widen,
     };
     format!(
         "table inet {table} {{\n\
@@ -326,8 +335,26 @@ mod tests {
                 queue,
                 remote_ports: vec![],
                 intercept: None,
+                llm: None,
             },
         )
+    }
+
+    #[test]
+    fn llm_port_is_admitted_from_the_guest_only() {
+        let t = vm_ruleset_with(
+            "abc",
+            "msks-x",
+            "10.0.0.1",
+            "10.0.0.2",
+            "eth0",
+            &VmShape {
+                llm: Some(8770),
+                ..Default::default()
+            },
+        );
+        assert!(t.contains("ip saddr 10.0.0.1 ip daddr 10.0.0.2 tcp dport 8770 accept"));
+        assert!(!t.contains("redirect"));
     }
 
     #[test]

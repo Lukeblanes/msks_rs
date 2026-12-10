@@ -115,7 +115,7 @@ fn load_ca(dir: &Path) -> anyhow::Result<Ca> {
     Ok(Ca { cert, key })
 }
 
-fn client_config(extra: &[CertificateDer<'static>]) -> Arc<rustls::ClientConfig> {
+pub(crate) fn client_config(extra: &[CertificateDer<'static>]) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     let bundle = std::env::var("SSL_CERT_FILE")
         .unwrap_or_else(|_| "/etc/ssl/certs/ca-certificates.crt".into());
