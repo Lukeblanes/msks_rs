@@ -7,6 +7,7 @@ pub mod dhcp;
 pub mod dns;
 pub mod dnsmsg;
 pub mod manager;
+pub mod nfq;
 pub mod nft;
 pub mod sock;
 pub mod tools;
