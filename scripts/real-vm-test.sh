@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Real-VM check: builds msksd/msks, downloads a pinned cloud-hypervisor, kernel
+# and Alpine rootfs (sha256-verified), then boots and stops a real microVM
+# through the msksd API with KVM.
+#
+# Run on a host with /dev/kvm and Docker:
+#
+#     scripts/real-vm-test.sh
+#
+# The host is not modified beyond a cache directory (default
+# <repo>/.cache/real-vm, override with REAL_VM_CACHE). The container needs
+# only /dev/kvm: no network devices, no privileges, no host network changes.
+# Network, shares and later phases are not exercised yet (not implemented).
+#
+# Original msks (https://github.com/mcdonc/msks, MIT, Chris McDonough) is the
+# behavioural reference; nothing here is copied from it.
+set -euo pipefail
+
+# ---- pinned inputs --------------------------------------------------------
+CH_VERSION=v54.0
+CH_URL=https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$CH_VERSION/cloud-hypervisor-static
+CH_SHA256=4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b
+
+KERNEL_TAG=ch-release-v6.16.9-20261001
+KERNEL_URL=https://github.com/cloud-hypervisor/linux/releases/download/$KERNEL_TAG/vmlinux-x86_64
+KERNEL_SHA256=0d1d7ec2443f9a65fa1191ffb5ca2370934964405cece218b20796f0a4520b23
+
+ALPINE_URL=https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/alpine-minirootfs-3.22.8-x86_64.tar.gz
+ALPINE_SHA256=2d7f46af9b7e86ad64ebeba3fe9b75b62dd5b259e708afb2ab21268f627696e5
+
+RUST_IMAGE=${RUST_IMAGE:-rust:1-bookworm}
+
+# ---- host side: start the container ---------------------------------------
+if [ "${1:-}" != "--inner" ]; then
+  repo=$(cd "$(dirname "$0")/.." && pwd)
+  cache=${REAL_VM_CACHE:-$repo/.cache/real-vm}
+  [ -c /dev/kvm ] || { echo "FAIL: /dev/kvm not found on this host" >&2; exit 2; }
+  command -v docker >/dev/null || { echo "FAIL: docker not found" >&2; exit 2; }
+  mkdir -p "$cache"
+  exec docker run --rm --device /dev/kvm \
+    -v "$repo":/src:ro -v "$cache":/cache \
+    -e RUSTUP_TOOLCHAIN=stable \
+    "$RUST_IMAGE" bash /src/scripts/real-vm-test.sh --inner
+fi
+
+# ---- container side --------------------------------------------------------
+export DEBIAN_FRONTEND=noninteractive
+export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
+step() { printf '\n== %s\n' "$*"; }
+fail() { echo "FAIL: $*" >&2; dump; exit 1; }
+WORK=$(mktemp -d)
+STATE=$WORK/state
+SOCK=$WORK/msksd.sock
+DAEMON_PID=
+dump() {
+  echo "---- msksd log" >&2; tail -n 40 "$WORK/msksd.log" 2>/dev/null >&2 || true
+  echo "---- guest console" >&2; tail -n 60 "$WORK/console.log" 2>/dev/null >&2 || true
+  for f in "$STATE"/vms/*/vmm.log; do [ -f "$f" ] && { echo "---- $f" >&2; tail -n 30 "$f" >&2; }; done
+}
+cleanup() { [ -n "$DAEMON_PID" ] && kill "$DAEMON_PID" 2>/dev/null || true; pkill -f cloud-hypervisor 2>/dev/null || true; }
+trap cleanup EXIT
+
+fetch() { # url sha256 dest
+  if [ -f "$3" ] && echo "$2  $3" | sha256sum -c --status; then return; fi
+  curl -fsSL --retry 3 -o "$3.part" "$1"
+  echo "$2  $3.part" | sha256sum -c --status || { echo "FAIL: checksum mismatch for $1" >&2; exit 1; }
+  mv "$3.part" "$3"
+}
+
+step "tools"
+apt-get update -qq >/dev/null
+apt-get install -y -qq --no-install-recommends socat qemu-utils e2fsprogs curl ca-certificates >/dev/null
+
+step "downloads (pinned, sha256-verified)"
+mkdir -p /cache/dl
+fetch "$CH_URL" "$CH_SHA256" /cache/dl/cloud-hypervisor
+fetch "$KERNEL_URL" "$KERNEL_SHA256" /cache/dl/vmlinux
+fetch "$ALPINE_URL" "$ALPINE_SHA256" /cache/dl/alpine-minirootfs.tar.gz
+install -m 0755 /cache/dl/cloud-hypervisor /usr/local/bin/cloud-hypervisor
+cloud-hypervisor --version
+
+step "build msksd and msks"
+cp -r /src/Cargo.toml /src/Cargo.lock /src/crates /src/rust-toolchain.toml "$WORK"/ 2>/dev/null
+( cd "$WORK" && cargo build -q -p msksd -p msks )
+BIN=/cache/target/debug
+
+step "guest image (Alpine minirootfs + busybox acpid, ext4)"
+ROOT=$WORK/rootfs
+mkdir -p "$ROOT" && tar -xzf /cache/dl/alpine-minirootfs.tar.gz -C "$ROOT"
+cat > "$ROOT/etc/inittab" <<'EOF'
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -t sysfs sys /sys
+::sysinit:/bin/mount -t devtmpfs dev /dev
+::sysinit:/bin/echo MSKS-GUEST-UP
+::respawn:/sbin/acpid -f
+ttyS0::respawn:/bin/sh
+::ctrlaltdel:/sbin/poweroff
+EOF
+echo 'button/power .* /sbin/poweroff' > "$ROOT/etc/acpid.conf"
+truncate -s 256M "$WORK/rootfs.img"
+mkfs.ext4 -q -F -d "$ROOT" "$WORK/rootfs.img"
+
+step "start msksd (unix socket only)"
+MSKSD_STATE_DIR=$STATE MSKSD_SOCKET=$SOCK MSKSD_HOST= \
+MSKSD_CLOUD_HYPERVISOR=/usr/local/bin/cloud-hypervisor \
+MSKSD_SHUTDOWN_TIMEOUT_S=60 \
+  "$BIN/msksd" serve >"$WORK/msksd.log" 2>&1 &
+DAEMON_PID=$!
+for _ in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
+[ -S "$SOCK" ] || fail "msksd did not open its socket"
+export MSKSC_URL=unix://$SOCK
+msks() { "$BIN/msks" "$@"; }
+msks health | grep -q '"status": "ok"' || fail "health"
+
+step "create and start a real VM"
+msks create real1 --kernel /cache/dl/vmlinux --rootfs "$WORK/rootfs.img" --cpus 1 --mem-mib 256 \
+  | grep -q '"status": "created"' || fail "create"
+# The serial console socket only carries output while someone is connected:
+# attach as soon as it appears.
+( for _ in $(seq 1 300); do
+    s=$(ls "$STATE"/vms/*/console.sock 2>/dev/null | head -n1) && [ -S "$s" ] && break; sleep 0.1; done
+  exec socat -u "UNIX-CONNECT:$s" - ) >"$WORK/console.log" 2>&1 &
+msks start real1 | grep -q running || fail "start did not report running"
+for _ in $(seq 1 60); do grep -q MSKS-GUEST-UP "$WORK/console.log" && break; sleep 1; done
+grep -q 'Linux version' "$WORK/console.log" && echo "ok: kernel booted ($(grep -m1 'Linux version' "$WORK/console.log" | cut -c1-70))"
+grep -q MSKS-GUEST-UP "$WORK/console.log" || fail "guest userspace did not come up within 60 s"
+echo "ok: guest userspace is up (MSKS-GUEST-UP on the serial console)"
+msks ls | grep -q running || fail "ls does not show running"
+
+step "graceful stop (ACPI power button -> guest acpid -> poweroff)"
+msks stop real1 | grep -q stopped || fail "stop did not report stopped"
+msks ls | grep -q stopped || fail "ls does not show stopped"
+echo "ok: guest powered off on the power button"
+
+step "restart, reset, delete"
+msks start real1 | grep -q running || fail "second start"
+msks stop real1 | grep -q stopped || fail "second stop"
+msks reset real1 | grep -q created || fail "reset"
+msks rm real1 | grep -q deleted || fail "rm"
+pgrep -f cloud-hypervisor >/dev/null && fail "a cloud-hypervisor process is still running"
+
+printf '\nPASS: real microVM booted, answered on the console, stopped on the power button,\nrestarted, was reset and deleted through msksd (cloud-hypervisor %s, kernel %s).\n' "$CH_VERSION" "$KERNEL_TAG"

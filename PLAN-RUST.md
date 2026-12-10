@@ -15,7 +15,7 @@ Decisiones de implementación (tomadas por el agente):
 
 - BD: `rusqlite` síncrono tras un hilo/`spawn_blocking`. SQLite no gana nada con async y el esquema se reutiliza tal cual.
 - GUI: `iced` (puro Rust, sin Qt). Se revisa al llegar a la fase 11.
-- Ubicación del Python: se queda donde está (`src/msks`) como referencia y banco de conformidad; el Rust vive en `crates/`.
+- Ubicación del Python: repo git nuevo (sin historial del original). El Python vive en `reference/msks-python/` (ignorado por git) como referencia y banco de conformidad; la historia del repo antiguo, en `reference/original.git`.
 - Crates creados por fase, no todos desde el principio: `msks-core`, `msks-vmm` y `msks-testkit` (doble de `cloud-hypervisor` para pruebas) en fases 0-1.
 - Edición Rust 2024; sin `unsafe` salvo `setsid`/`kill` en el driver y la futura FFI de NFQUEUE.
 - Las pruebas del driver usan un `fake-ch` propio más `qemu-img` y `mkfs.ext4` reales. La microvm del agente no tiene `/dev/kvm`; el arranque real de un guest solo se puede comprobar en el portátil del usuario.
@@ -36,7 +36,7 @@ Decisiones ya tomadas con el usuario:
 
 ## 1. Mapa del original
 
-Medido en `src/msks/msks` (líneas de Python, sin tests; los tests son otras ~155k).
+Medido en `reference/msks-python/src/msks/msks` (líneas de Python, sin tests; los tests son otras ~155k).
 
 | Módulo | Líneas | Qué hace | Depende de |
 |---|---:|---|---|
@@ -225,6 +225,19 @@ corta con el usuario.
 - `age`, almacén de secretos, sentinelas.
 - MITM transparente con CA propia, sustitución en el cable, sonda `secretprobe`.
 - Comprobación: la VM nunca ve el valor; el servicio externo lo recibe; fail-closed con 502.
+
+**Opciones de alcance del interceptor (decide el usuario; sin implementar).**
+
+Qué usa el original de mitmproxy (`interceptor/engine.py`, 1,9k líneas Python en total): un `Master` embebido con un addon; modo *transparent* con un listener por tap (el workspace se deduce de la dirección de escucha); hooks `tls_clienthello`, `tls_start_client`, `server_connect`, `request`, `response`; contexto TLS del cliente con la lista de cifrados por defecto de mitmproxy; CA propia; HTTP/1 y HTTP/2, con cuidado en la longitud de respuestas sin marco; sustitución de sentinelas en cabeceras y query; destino fijado al nombre verificado por SNI; fail-closed con 502.
+
+Candidatos (comprobado: README/Cargo.toml de mitmproxy_rs y `cargo info`; el resto es lectura de la API, no probado):
+- **`mitmproxy_rs` (propuesta del usuario): no sirve como proxy.** Son las piezas Rust del mitmproxy Python: modo WireGuard, redirección local macOS/Windows/Linux (eBPF), content views y resaltado, más los bindings PyO3. No contiene el proxy HTTP/TLS, que sigue en Python. Todo el workspace es `publish = false` (licencia MIT, 0.13.0-dev); el crate `mitmproxy` de crates.io es un placeholder reservado (0.0.1). Habría que depender por git y no aporta lo que falta. Solo tendría sentido el modo WireGuard, que no es el diseño del original (tap + nft).
+- **A. `hudsucker` 0.25 (MIT/Apache).** Proxy MITM sobre hyper + rustls + rcgen, con hooks `handle_request`/`handle_response`/`handle_websocket`, `should_intercept_tls(client_hello)` y CA generada con rcgen. Es un proxy explícito, guiado por `CONNECT`; no tiene modo transparente. Haría falta nuestro propio bucle de aceptación (destino original por `SO_ORIGINAL_DST`/nft, lectura del SNI, listener por tap) alimentando su pipeline, o parchearlo. Coste estimado: medio (~2-3 semanas), con riesgo en HTTP/2 y en reemplazar el TLS por destino.
+- **B. hyper + rustls + rcgen propios.** Listener transparente por tap, `LazyConfigAcceptor` para ver el ClientHello (SNI/ALPN), hoja firmada al vuelo con la CA, cliente `hyper-rustls` hacia el upstream con el SNI verificado, hooks propios. Control total y mismas piezas que ya usa el daemon. Coste: más alto (~3-5 semanas) y mantener el código HTTP/2, la longitud de las respuestas y los upgrades.
+- **C. Sidecar mitmproxy Python.** Mantener el addon actual en un proceso aparte y hablar con él por socket. Casi sin coste y 100 % compatible, pero el demonio deja de ser solo Rust (rompe el objetivo de la reescritura).
+- **D. Aplazar.** Fases 8-9 sin interceptor; secretos con `age` sin sustitución en el cable.
+
+Recomendación: B si se quiere control y compatibilidad total del comportamiento; A si se prioriza ahorrar tiempo y se acepta adaptar el modo transparente. Ninguna se implementa sin decisión del usuario.
 
 ### Fase 8: proxy LLM
 - Router OpenAI-compatible y Anthropic, tokens por workspace.
