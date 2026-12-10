@@ -144,7 +144,7 @@ async fn find(c: &Client, refs: &[String], name: &str) -> Result<Value> {
     }
 }
 
-fn identity_path() -> Result<String> {
+pub fn identity_path() -> Result<String> {
     match std::env::var("MSKSC_IDENTITY_FILE") {
         Ok(f) if !f.is_empty() => Ok(f),
         _ => bail!("no identity file: set MSKSC_IDENTITY_FILE to the workspace key's private half"),
@@ -279,14 +279,23 @@ pub async fn run(c: &Client, cmd: SecretCmd) -> Result<()> {
     Ok(())
 }
 
-async fn unlock(c: &Client, as_json: bool) -> Result<()> {
-    let path = identity_path()?;
-    let key =
-        std::fs::read(&path).with_context(|| format!("cannot read the identity file {path}"))?;
-    let enc = msks_age::key_is_encrypted(&key).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-    let pass: Arc<Option<String>> = Arc::new(if enc { passphrase(&path) } else { None });
-    let pending = call(c, Method::GET, "/api/v1/secrets/pending", None).await?;
-    let (mut items, mut left, mut corrupt) = (vec![], vec![], vec![]);
+/// What one identity key made of the daemon's pending rows: the values it
+/// opened (row id, scope/name, plaintext), the rows no stanza of it matches
+/// (another operator's), and the rows whose ciphertext does not parse.
+#[derive(Default)]
+pub struct Opened {
+    pub items: Vec<(Value, String, String)>,
+    pub left: Vec<String>,
+    pub corrupt: Vec<String>,
+}
+
+/// Decrypt the locked rows of `GET /secrets/pending` with `key` (an OpenSSH
+/// private key file; `pass` opens an encrypted one). A wrong passphrase is
+/// an error, not a row left locked. Blocking: an encrypted key runs its KDF.
+pub fn open_pending(pending: &Value, key: &[u8], pass: Option<String>) -> Result<Opened> {
+    let enc = msks_age::key_is_encrypted(key).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let pass = Arc::new(pass);
+    let mut o = Opened::default();
     for row in pending.as_array().into_iter().flatten() {
         if row["unlocked"] == true || row["blobs"].as_array().is_none_or(|b| b.is_empty()) {
             continue;
@@ -303,7 +312,7 @@ async fn unlock(c: &Client, as_json: bool) -> Result<()> {
                 continue;
             };
             let p = pass.clone();
-            match msks_age::decrypt(&ct, &key, move || (*p).clone()) {
+            match msks_age::decrypt(&ct, key, move || (*p).clone()) {
                 Ok(v) => {
                     outcome = Some(String::from_utf8_lossy(&v).trim().to_string());
                     break;
@@ -314,22 +323,42 @@ async fn unlock(c: &Client, as_json: bool) -> Result<()> {
             }
         }
         match outcome {
-            Some(v) if !v.is_empty() => items.push((row["id"].clone(), name, v)),
-            _ if bad => corrupt.push(name),
-            _ => left.push(name),
+            Some(v) if !v.is_empty() => o.items.push((row["id"].clone(), name, v)),
+            _ if bad => o.corrupt.push(name),
+            _ => o.left.push(name),
         }
     }
+    Ok(o)
+}
+
+/// The `POST /secrets/unlock` body for what [`open_pending`] opened.
+pub fn unlock_body(items: &[(Value, String, String)]) -> Value {
+    let values: Vec<Value> = items
+        .iter()
+        .map(|(id, _, v)| json!({"placeholder_id": id, "value": v}))
+        .collect();
+    json!({"values": values})
+}
+
+async fn unlock(c: &Client, as_json: bool) -> Result<()> {
+    let path = identity_path()?;
+    let key =
+        std::fs::read(&path).with_context(|| format!("cannot read the identity file {path}"))?;
+    let enc = msks_age::key_is_encrypted(&key).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    let pass = if enc { passphrase(&path) } else { None };
+    let pending = call(c, Method::GET, "/api/v1/secrets/pending", None).await?;
+    let Opened {
+        items,
+        left,
+        corrupt,
+    } = open_pending(&pending, &key, pass)?;
     let mut uploaded = json!({"unlocked": [], "rows": []});
     if !items.is_empty() {
-        let values: Vec<Value> = items
-            .iter()
-            .map(|(id, _, v)| json!({"placeholder_id": id, "value": v}))
-            .collect();
         uploaded = call(
             c,
             Method::POST,
             "/api/v1/secrets/unlock",
-            Some(json!({"values": values})),
+            Some(unlock_body(&items)),
         )
         .await?;
     }
@@ -363,4 +392,73 @@ async fn unlock(c: &Client, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh ed25519 key (`pass` empty: unencrypted): private bytes and
+    /// the public line.
+    fn keypair(dir: &std::path::Path, name: &str, pass: &str) -> (Vec<u8>, String) {
+        let p = dir.join(name);
+        let o = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", pass, "-f"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        let public = std::fs::read_to_string(p.with_extension("pub")).unwrap();
+        (std::fs::read(&p).unwrap(), public.trim().to_string())
+    }
+
+    fn row(id: u64, name: &str, blobs: &[&[u8]]) -> Value {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        json!({"id": id, "name": name, "workspaces": [], "unlocked": false,
+               "blobs": blobs.iter().map(|b| json!({"ciphertext": b64.encode(b)})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn open_pending_sorts_rows_by_what_the_key_does_with_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (mine, mine_pub) = keypair(d.path(), "mine", "");
+        let (_, theirs_pub) = keypair(d.path(), "theirs", "");
+        let ct = |v: &[u8], p: &str| msks_age::encrypt(v, p).unwrap();
+        let mut warm = row(4, "W", &[&ct(b"w", &mine_pub)]);
+        warm["unlocked"] = json!(true);
+        let pending = json!([
+            row(
+                1,
+                "GH",
+                &[&ct(b"theirs", &theirs_pub), &ct(b" ghp_x\n", &mine_pub)]
+            ),
+            row(2, "K", &[&ct(b"k", &theirs_pub)]),
+            row(3, "BAD", &[b"not age"]),
+            warm,
+            row(5, "EMPTY", &[]),
+        ]);
+        let o = open_pending(&pending, &mine, None).unwrap();
+        assert_eq!(o.items, vec![(json!(1), "*/GH".into(), "ghp_x".into())]);
+        assert_eq!(
+            (o.left, o.corrupt),
+            (vec!["*/K".into()], vec!["*/BAD".into()])
+        );
+        assert_eq!(
+            unlock_body(&o.items),
+            json!({"values": [{"placeholder_id": 1, "value": "ghp_x"}]})
+        );
+    }
+
+    #[test]
+    fn open_pending_with_an_encrypted_key() {
+        let d = tempfile::tempdir().unwrap();
+        let (key, public) = keypair(d.path(), "enc", "hunter22");
+        let pending = json!([row(1, "GH", &[&msks_age::encrypt(b"v", &public).unwrap()])]);
+        let e = open_pending(&pending, &key, Some("wrong".into()))
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("passphrase"), "{e}");
+        let o = open_pending(&pending, &key, Some("hunter22".into())).unwrap();
+        assert_eq!(o.items.len(), 1);
+    }
 }
