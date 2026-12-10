@@ -4,6 +4,9 @@
 //! decider and shows held requests above the tabs. The Secrets tab mints,
 //! renews, revokes and unlocks placeholders (the key is the CLI's
 //! `MSKSC_IDENTITY_FILE`; its passphrase, if any, is asked in the window).
+//! The Images tab lists the catalog (default marker, hash prefix, import
+//! time), sets the default, removes an image after a confirmation and
+//! imports an archive by a path the daemon can read.
 //! The Workspaces tab shows each workspace's secret coverage (`all`: it
 //! also takes the daemon-wide placeholders; `scoped`: only those minted
 //! for it) and switches the selected one.
@@ -64,6 +67,7 @@ pub enum Field {
     Ttl,
     RenewTtl,
     Passphrase,
+    ImportPath,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +98,15 @@ pub enum Msg {
     Unlock,
     UnlockPass,
     UnlockCancel,
+    /// Images tab: make the picked image the default, remove it (after a
+    /// confirmation), import an archive the daemon can read.
+    MakeDefault,
+    RemoveImage,
+    RemoveImageConfirmed,
+    RemoveImageCancel,
+    ImportImage,
+    /// An import ended (its own message: it clears the in-flight flag).
+    Imported(Result<String, String>),
     /// An unlock ended; `true` when it was the automatic one.
     Unlocked(bool, UnlockEnd),
 }
@@ -165,6 +178,48 @@ fn workspace_rows(v: &Value) -> Vec<Vec<String>> {
                     w["secret_coverage"].as_str().unwrap_or("all")
                 ),
                 s("id"),
+            ]
+        })
+        .collect()
+}
+
+/// An import stamp (`…T16:08:31.247+00:00`, always UTC) to the minute, or
+/// `-` when the image predates stamps.
+fn imported_cell(v: &Value) -> String {
+    match v.as_str() {
+        Some(s) if s.len() >= 16 && s.as_bytes()[10] == b'T' => {
+            format!("{} {} UTC", &s[..10], &s[11..16])
+        }
+        _ => "-".into(),
+    }
+}
+
+/// Images tab rows, by ref and, within one ref, newest import first (the
+/// Python GUI's order): ref, default marker, hash prefix, import time, full
+/// hash (last, hidden).
+fn image_rows(v: &Value) -> Vec<Vec<String>> {
+    let mut items: Vec<&Value> = v.as_array().into_iter().flatten().collect();
+    // The stamps are one fixed UTC format, so they sort as text.
+    items.sort_by(|a, b| b["imported"].as_str().cmp(&a["imported"].as_str()));
+    let key = |r: &Value| {
+        (
+            r["name"].as_str().unwrap_or("").to_string(),
+            r["version"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    items.sort_by_key(|r| key(r));
+    items
+        .into_iter()
+        .map(|r| {
+            let hash = r["hash"].as_str().unwrap_or("");
+            vec![
+                r["ref"]
+                    .as_str()
+                    .map_or_else(|| format!("{}:{}", key(r).0, key(r).1), str::to_string),
+                if r["default"] == true { "default" } else { "-" }.into(),
+                hash.chars().take(12).collect(),
+                imported_cell(&r["imported"]),
+                hash.to_string(),
             ]
         })
         .collect()
@@ -359,6 +414,13 @@ pub struct Gui {
     /// The automatic ask found the daemon down: run it again on the next
     /// good load.
     unlock_retry: bool,
+    /// The picked image by full hash (rows reorder on refresh).
+    image: Option<String>,
+    confirm_remove_image: bool,
+    /// The archive path for an import, as the daemon reads it.
+    import_path: String,
+    /// An import is out (one at a time; a big archive takes a while).
+    importing: bool,
 }
 
 /// An `/events` frame as a decider message, if it is one.
@@ -440,6 +502,8 @@ async fn load(c: Arc<Client>, tab: usize, path: String) -> Msg {
             secret_rows(&v)
         } else if tab == 0 {
             workspace_rows(&v)
+        } else if tab == 2 {
+            image_rows(&v)
         } else {
             rows_from_json(tab, &v)
         }),
@@ -471,6 +535,10 @@ impl Gui {
             unlock_auto: false,
             pass_asked: false,
             unlock_retry: false,
+            image: None,
+            confirm_remove_image: false,
+            import_path: String::new(),
+            importing: false,
         };
         let t = Task::batch([g.refresh(), g.start_unlock(true, None)]);
         (g, t)
@@ -490,6 +558,11 @@ impl Gui {
         Task::perform(unlock_flow(self.c.clone(), pass), move |e| {
             Msg::Unlocked(auto, e)
         })
+    }
+
+    /// The picked image's row (ref, default, prefix, imported, hash).
+    fn picked_image(&self) -> Option<&Vec<String>> {
+        self.rows.iter().find(|r| r.last() == self.image.as_ref())
     }
 
     fn refresh(&self) -> Task<Msg> {
@@ -514,6 +587,8 @@ impl Gui {
                 self.sentinel = None;
                 self.secret = None;
                 self.confirm_revoke = false;
+                self.image = None;
+                self.confirm_remove_image = false;
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -525,6 +600,11 @@ impl Gui {
                         if t == 1 && !self.rows.iter().any(|r| r.last() == self.secret.as_ref()) {
                             self.secret = None;
                             self.confirm_revoke = false;
+                        }
+                        // An image removed elsewhere.
+                        if t == 2 && !self.rows.iter().any(|r| r.last() == self.image.as_ref()) {
+                            self.image = None;
+                            self.confirm_remove_image = false;
                         }
                         if self.status_err {
                             self.status.clear();
@@ -556,6 +636,10 @@ impl Gui {
                 if self.tab == 1 {
                     self.secret = self.rows.get(i).and_then(|r| r.last().cloned());
                     self.confirm_revoke = false;
+                }
+                if self.tab == 2 {
+                    self.image = self.rows.get(i).and_then(|r| r.last().cloned());
+                    self.confirm_remove_image = false;
                 }
                 Task::none()
             }
@@ -618,6 +702,7 @@ impl Gui {
                     Field::Ttl => &mut self.mint.ttl,
                     Field::RenewTtl => &mut self.renew_ttl,
                     Field::Passphrase => &mut self.passphrase,
+                    Field::ImportPath => &mut self.import_path,
                 } = v;
                 Task::none()
             }
@@ -705,6 +790,95 @@ impl Gui {
                 };
                 let p = format!("/api/v1/secrets/{id}");
                 call_task(self.c.clone(), Method::DELETE, p, None, "revoke".into())
+            }
+            Msg::MakeDefault => {
+                let Some(row) = self.picked_image() else {
+                    return Task::none();
+                };
+                if row[1] == "default" {
+                    self.status = format!("{} is already the default", row[0]);
+                    self.status_err = false;
+                    return Task::none();
+                }
+                // By full hash, like the Python GUI: a ref can name several
+                // builds.
+                let body = json!({"ref": row[4]});
+                let what = format!("default {}", row[0]);
+                call_task(
+                    self.c.clone(),
+                    Method::POST,
+                    "/api/v1/images/default".into(),
+                    Some(body),
+                    what,
+                )
+            }
+            Msg::RemoveImage => {
+                self.confirm_remove_image = self.image.is_some();
+                Task::none()
+            }
+            Msg::RemoveImageCancel => {
+                self.confirm_remove_image = false;
+                Task::none()
+            }
+            Msg::RemoveImageConfirmed => {
+                self.confirm_remove_image = false;
+                // The pick stays: a refusal (in use) keeps it, and the next
+                // load drops a removed image.
+                let Some(row) = self.picked_image().cloned() else {
+                    return Task::none();
+                };
+                let p = format!("/api/v1/images/{}", row[4]);
+                call_task(
+                    self.c.clone(),
+                    Method::DELETE,
+                    p,
+                    None,
+                    format!("remove {}", row[0]),
+                )
+            }
+            Msg::ImportImage => {
+                let path = self.import_path.trim().to_string();
+                if self.importing {
+                    return Task::none();
+                }
+                if path.is_empty() {
+                    self.status = "import: archive path is empty".into();
+                    self.status_err = false;
+                    return Task::none();
+                }
+                self.importing = true;
+                self.status = format!("importing {path}…");
+                self.status_err = false;
+                let c = self.c.clone();
+                Task::perform(
+                    async move {
+                        let body = json!({"source": path});
+                        match c.request(Method::POST, "/api/v1/images", Some(body)).await {
+                            Ok((st, v)) if st < 400 => Ok(format!(
+                                "imported {} ({})",
+                                v["ref"].as_str().unwrap_or("?"),
+                                v["hash"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(12)
+                                    .collect::<String>()
+                            )),
+                            Ok((st, v)) => Err(format!("import: {st} {}", v["detail"])),
+                            Err(e) => Err(format!("import: {e}")),
+                        }
+                    },
+                    Msg::Imported,
+                )
+            }
+            Msg::Imported(r) => {
+                self.importing = false;
+                if r.is_ok() {
+                    self.import_path.clear();
+                }
+                self.status_err = false;
+                self.status = r.unwrap_or_else(|e| e);
+                self.refresh()
             }
             Msg::Unlock => {
                 if self.pass_for.is_some() {
@@ -811,9 +985,11 @@ impl Gui {
             }
         }
         for (i, r) in self.rows.iter().enumerate().filter(|_| self.tab != 3) {
-            let line = r[..r.len() - usize::from(self.tab == 1)].join("   ");
+            let line = r[..r.len() - usize::from(self.tab == 1 || self.tab == 2)].join("   ");
             let picked = if self.tab == 1 {
                 self.secret.is_some() && r.last() == self.secret.as_ref()
+            } else if self.tab == 2 {
+                self.image.is_some() && r.last() == self.image.as_ref()
             } else {
                 self.sel == Some(i)
             };
@@ -840,6 +1016,27 @@ impl Gui {
                 _ => "Only scoped secrets",
             };
             actions = actions.push(button(label).on_press_maybe(cov.map(Msg::Coverage)));
+        }
+        if self.tab == 2 {
+            let picked = self.image.is_some();
+            actions = match self.picked_image().filter(|_| self.confirm_remove_image) {
+                Some(r) => actions
+                    .push(text(format!("Remove {} from the catalog?", r[0])))
+                    .push(button("Yes, remove").on_press(Msg::RemoveImageConfirmed))
+                    .push(button("Cancel").on_press(Msg::RemoveImageCancel)),
+                None => actions
+                    .push(button("Make default").on_press_maybe(picked.then_some(Msg::MakeDefault)))
+                    .push(button("Remove").on_press_maybe(picked.then_some(Msg::RemoveImage)))
+                    .push(
+                        text_input("archive path on the daemon's host", &self.import_path)
+                            .on_input(|v| Msg::Edit(Field::ImportPath, v))
+                            .on_submit(Msg::ImportImage),
+                    )
+                    .push(
+                        button("Import")
+                            .on_press_maybe((!self.importing).then_some(Msg::ImportImage)),
+                    ),
+            };
         }
         let mut secrets = Column::new().spacing(6);
         if self.tab == 1 {
@@ -1086,6 +1283,69 @@ mod tests {
             let e = mint_body(&f, ws).unwrap_err();
             assert!(e.contains(err), "{e}");
         }
+    }
+
+    #[test]
+    fn image_rows_sort_by_ref_then_newest_and_carry_the_hash_last() {
+        let v = json!([
+            {"hash": "bbbbbbbbbbbbbbbbbb", "name": "deb", "version": "12", "ref": "deb:12",
+             "default": false, "imported": "2026-12-01T10:00:00.000000+00:00"},
+            {"hash": "cccccccccccccccccc", "name": "deb", "version": "12", "ref": "deb:12",
+             "default": true, "imported": "2026-12-09T16:08:31.247336+00:00"},
+            {"hash": "aaaaaaaaaaaaaaaaaa", "name": "alp", "version": "3", "ref": "alp:3",
+             "default": false, "imported": null},
+        ]);
+        let rows = image_rows(&v);
+        let order: Vec<&str> = rows.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "aaaaaaaaaaaaaaaaaa",
+                "cccccccccccccccccc",
+                "bbbbbbbbbbbbbbbbbb"
+            ]
+        );
+        assert_eq!(
+            rows[0],
+            ["alp:3", "-", "aaaaaaaaaaaa", "-", "aaaaaaaaaaaaaaaaaa"]
+        );
+        assert_eq!(rows[1][1], "default");
+        assert_eq!(rows[1][3], "2026-12-09 16:08 UTC");
+    }
+
+    #[test]
+    fn image_actions_need_a_pick_and_remove_asks_first() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let _ = g.update(Msg::Tab(2));
+        let row = |r: &str, d: &str, h: &str| {
+            vec![r.into(), d.into(), h[..4].into(), "-".into(), h.into()]
+        };
+        let _ = g.update(Msg::Loaded(
+            2,
+            Ok(vec![
+                row("a:1", "default", "h1h1h1"),
+                row("b:1", "-", "h2h2h2"),
+            ]),
+        ));
+        let _ = g.update(Msg::RemoveImage);
+        assert!(!g.confirm_remove_image, "nothing picked");
+        let _ = g.update(Msg::Select(0));
+        assert_eq!(g.image.as_deref(), Some("h1h1h1"));
+        let _ = g.update(Msg::MakeDefault);
+        assert_eq!(g.status, "a:1 is already the default");
+        let _ = g.update(Msg::RemoveImage);
+        assert!(g.confirm_remove_image);
+        let _ = g.update(Msg::RemoveImageCancel);
+        assert!(!g.confirm_remove_image);
+        // Removed elsewhere: the pick and the question go.
+        let _ = g.update(Msg::RemoveImage);
+        let _ = g.update(Msg::Loaded(2, Ok(vec![row("b:1", "-", "h2h2h2")])));
+        assert_eq!(g.image, None);
+        assert!(!g.confirm_remove_image);
+        // An empty path is refused before anything is sent.
+        let _ = g.update(Msg::ImportImage);
+        assert_eq!(g.status, "import: archive path is empty");
+        assert!(!g.importing);
     }
 
     #[test]

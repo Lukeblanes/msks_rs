@@ -72,7 +72,12 @@ pub fn rows_from_json(tab: usize, v: &Value) -> Vec<Vec<String>> {
                     .into(),
                 ]
             }
-            2 => vec![s(w, "name"), s(w, "size"), s(w, "id")],
+            // `GET /images` has no size or id: ref, default, hash prefix.
+            2 => vec![
+                s(w, "ref"),
+                if w["default"] == true { "default" } else { "" }.into(),
+                s(w, "hash").chars().take(12).collect(),
+            ],
             _ => vec![s(w, "name")],
         })
         .collect()
@@ -287,6 +292,16 @@ mod tests {
             ]
         );
         assert_eq!(rows_from_json(0, &json!({})), Vec::<Vec<String>>::new());
+    }
+
+    #[test]
+    fn image_rows_read_what_the_api_sends() {
+        let r = rows_from_json(
+            2,
+            &json!([{"ref":"deb:12","hash":"0123456789abcdef","default":true},{"ref":"alp:3","hash":"ff"}]),
+        );
+        assert_eq!(r[0], ["deb:12", "default", "0123456789ab"]);
+        assert_eq!(r[1], ["alp:3", "", "ff"]);
     }
 
     #[test]
