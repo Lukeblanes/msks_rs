@@ -6,6 +6,7 @@ mod api;
 mod auth;
 mod clone;
 mod events;
+mod forward;
 mod images_api;
 mod resize;
 mod server;

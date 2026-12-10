@@ -67,6 +67,8 @@ pub struct VmmSettings {
     pub request_timeout_s: f64,
     pub shutdown_timeout_s: f64,
     pub console_wait_timeout_s: f64,
+    /// How long a forward dial keeps retrying a booting guest.
+    pub forward_wait_timeout_s: f64,
     pub qemu_img: String,
     pub mkfs_ext4: String,
     pub resize2fs: String,
@@ -98,6 +100,7 @@ impl Default for VmmSettings {
             request_timeout_s: 5.0,
             shutdown_timeout_s: 90.0,
             console_wait_timeout_s: 15.0,
+            forward_wait_timeout_s: 15.0,
             qemu_img: "qemu-img".into(),
             mkfs_ext4: "mkfs.ext4".into(),
             resize2fs: "resize2fs".into(),
@@ -145,6 +148,11 @@ impl VmmSettings {
                 env,
                 "MSKSD_CONSOLE_WAIT_TIMEOUT_S",
                 d.console_wait_timeout_s,
+            )?,
+            forward_wait_timeout_s: get_f64(
+                env,
+                "MSKSD_FORWARD_WAIT_TIMEOUT_S",
+                d.forward_wait_timeout_s,
             )?,
             qemu_img: get(env, "MSKSD_QEMU_IMG", &d.qemu_img),
             mkfs_ext4: get(env, "MSKSD_MKFS_EXT4", &d.mkfs_ext4),

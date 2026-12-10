@@ -890,6 +890,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -946,6 +947,7 @@ dependencies = [
  "axum-server",
  "chrono",
  "clap",
+ "futures-util",
  "http-body-util",
  "hyper-util",
  "libc",
@@ -961,6 +963,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tower",
  "tracing",

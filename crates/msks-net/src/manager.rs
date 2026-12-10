@@ -30,6 +30,8 @@ struct Live {
     net: Ipv4Addr,
     att: Attachment,
     tasks: Vec<JoinHandle<()>>,
+    /// Cancelled on detach: live forwards end with the tap.
+    forwards: tokio_util::sync::CancellationToken,
 }
 
 pub struct NetManager {
@@ -126,6 +128,7 @@ impl NetManager {
                 self.live.lock().unwrap().insert(
                     id.to_string(),
                     Live {
+                        forwards: Default::default(),
                         net,
                         att: att.clone(),
                         tasks,
@@ -205,10 +208,55 @@ impl NetManager {
     pub async fn detach(&self, id: &str) -> Result<()> {
         let live = self.live.lock().unwrap().remove(id);
         let Some(l) = live else { return Ok(()) };
+        l.forwards.cancel();
         for t in &l.tasks {
             t.abort();
         }
         self.tear_down(id, &l.att.tap).await
+    }
+
+    /// A TCP stream to the guest's `port`. The dial retries until the
+    /// deadline: a freshly booted guest races DHCP against its services, so
+    /// a refusal in that window is bring-up, not failure. The token ends
+    /// the forward when the workspace's network is torn down.
+    pub async fn forward_stream(
+        &self,
+        id: &str,
+        port: u16,
+        wait: std::time::Duration,
+    ) -> Result<(tokio::net::TcpStream, tokio_util::sync::CancellationToken)> {
+        let (att, token) = {
+            let live = self.live.lock().unwrap();
+            let l = live.get(id).ok_or_else(|| {
+                MicrovmError::failed(format!(
+                    "workspace {id} has no live network attachment (not running, or created without egress)"
+                ))
+            })?;
+            (l.att.clone(), l.forwards.child_token())
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        let addr = SocketAddrV4::new(att.guest_ip, port);
+        let mut last: String;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(
+                left.max(std::time::Duration::from_millis(1)),
+                tokio::net::TcpStream::connect(addr),
+            )
+            .await
+            {
+                Ok(Ok(s)) => return Ok((s, token)),
+                Ok(Err(e)) => last = e.to_string(),
+                Err(_) => last = "timed out".into(),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(MicrovmError::failed(format!(
+                    "could not reach {addr} within {:.0}s: {last}",
+                    wait.as_secs_f64()
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
     }
 
     pub fn attachment(&self, id: &str) -> Option<Attachment> {

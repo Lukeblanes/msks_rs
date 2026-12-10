@@ -51,6 +51,10 @@ impl LocalCloudHypervisor {
         self
     }
 
+    pub fn net(&self) -> Option<&Arc<msks_net::manager::NetManager>> {
+        self.net.as_ref()
+    }
+
     pub fn settings(&self) -> &VmmSettings {
         &self.settings
     }

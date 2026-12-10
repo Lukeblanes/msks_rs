@@ -95,6 +95,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/events", get(crate::events::events_ws))
+        .route(
+            "/api/v1/workspaces/{id}/forward/{port}",
+            get(crate::forward::forward_ws),
+        )
         .route("/api/v1/tokens", post(create_token).get(list_tokens))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/create-defaults", get(create_defaults))
