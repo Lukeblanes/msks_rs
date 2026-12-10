@@ -141,6 +141,8 @@ nslookup example.com >/dev/null 2>&1 && echo NET-DNS-OK || echo NET-DNS-FAILED
 wget -T 10 -q -O /dev/null http://example.com && echo NET-EGRESS-OK || echo NET-EGRESS-FAILED
 wget -T 5 -q -O /dev/null http://$HOSTIP:8099/ && echo NET-HOSTPORT-REACHABLE || echo NET-HOSTPORT-BLOCKED
 nslookup example.com 1.1.1.1 >/dev/null 2>&1 && echo NET-OUTSIDE-DNS-REACHABLE || echo NET-OUTSIDE-DNS-BLOCKED
+nslookup iana.org >/dev/null 2>&1 && echo NET-OTHER-RESOLVES || echo NET-OTHER-NXDOMAIN
+wget -T 5 -q -O /dev/null http://1.1.1.1/ && echo NET-RAWIP-REACHABLE || echo NET-RAWIP-BLOCKED
 echo NET-DONE
 # The host writes the other VM's address on the console once both have leases.
 read -t 300 -r L </dev/console
@@ -227,6 +229,40 @@ grep -q '^PEER-BLOCKED' "$WORK/console2.log" || fail "real2 reached or could not
 echo "ok: neither guest could ping the other (note: a drop is also what a broken ping looks like; ping to the gateway is not a control since the input chain drops ICMP)"
 msks stop real2 | grep -q stopped || fail "stop real2"
 msks rm real2 | grep -q deleted || fail "rm real2"
+
+step "egress modes: static allow list, then interactive consent"
+# static: only example.com:80 is allowed; other names are NXDOMAIN and a raw
+# address gets no connection.
+create_vm real3; ID3=$VMID
+msks egress mode real3 static --allow example.com:80 | grep -q '"mode": "static"' || fail "set static mode"
+attach_console real3 "$ID3" "$WORK/console3.log"
+msks start real3 | grep -q running || fail "start real3"
+for _ in $(seq 1 120); do grep -q NET-DONE "$WORK/console3.log" && break; sleep 1; done
+echo "---- static guest report"; grep -E '^NET-(DNS|EGRESS|OTHER|RAWIP)' "$WORK/console3.log" || true; echo "----"
+grep -q '^NET-DNS-OK' "$WORK/console3.log" || fail "static: the allow-listed name did not resolve"
+grep -q '^NET-EGRESS-OK' "$WORK/console3.log" || fail "static: the allow-listed name was not reachable"
+grep -q '^NET-OTHER-NXDOMAIN' "$WORK/console3.log" || fail "static: another name resolved"
+grep -q '^NET-RAWIP-BLOCKED' "$WORK/console3.log" || fail "static: a raw address was reachable"
+msks egress ls real3 | grep -q 'iana.org' || fail "static: the refused name left no trail"
+echo "ok: static mode answered the allow list only, refused other names and raw addresses"
+msks stop real3 | grep -q stopped || fail "stop real3"
+msks rm real3 | grep -q deleted || fail "rm real3"
+# interactive: a decider (auto allow, one answer) is attached before boot; the
+# first connection (example.com) is allowed, the second (1.1.1.1) is refused.
+create_vm real4; ID4=$VMID
+msks egress mode real4 interactive | grep -q '"mode": "interactive"' || fail "set interactive mode"
+attach_console real4 "$ID4" "$WORK/console4.log"
+msks egress watch real4 --auto allow --duration 5m --count 1 >"$WORK/watch4.log" 2>&1 &
+sleep 1
+msks start real4 | grep -q running || fail "start real4"
+for _ in $(seq 1 120); do grep -q NET-DONE "$WORK/console4.log" && break; sleep 1; done
+echo "---- interactive guest report"; grep -E '^NET-(DNS|EGRESS|OTHER|RAWIP)' "$WORK/console4.log" || true; cat "$WORK/watch4.log" || true; echo "----"
+grep -q '^NET-EGRESS-OK' "$WORK/console4.log" || fail "interactive: the decider's allow did not let the connection through"
+grep -q '^NET-RAWIP-BLOCKED' "$WORK/console4.log" || fail "interactive: a second connection went through unasked"
+msks egress ls real4 --decision allowed | grep -q '"decision": "allowed"' || fail "interactive: the verdict is not in the trail"
+echo "ok: interactive mode held the connection for the decider and refused the unanswered one"
+msks stop real4 | grep -q stopped || fail "stop real4"
+msks rm real4 | grep -q deleted || fail "rm real4"
 
 step "graceful stop (ACPI power button -> guest acpid -> poweroff)"
 msks stop real1 | grep -q stopped || fail "stop did not report stopped"
