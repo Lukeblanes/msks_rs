@@ -11,7 +11,7 @@ use msks_core::spec::VmStatus;
 use msks_store::NewWorkspace;
 use msks_vmm::paths::{home_volume_path, overlay_path};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::Path as FsPath;
 
 use crate::api::{ApiError, ApiResult, Shared, db, host_mismatch, workspace_or_404, ws_json};
@@ -190,7 +190,14 @@ pub async fn clone_workspace(
         },
     };
     match db(&st, move |s| s.create_workspace(&row)).await {
-        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response()),
+        Ok(w) => {
+            st.hub.publish(
+                "workspace.created",
+                json!({"id": w.id, "name": w.name}),
+                Some(w.owner_uid),
+            );
+            Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response())
+        }
         Err(e) => {
             for (_, d) in &pairs {
                 let _ = std::fs::remove_file(d);

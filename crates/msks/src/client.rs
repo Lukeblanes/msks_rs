@@ -12,6 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
 pub struct Client {
     target: Target,
     token: Option<String>,
@@ -78,26 +81,21 @@ impl Client {
         })
     }
 
-    /// Returns (status, JSON body or Null).
-    pub async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<(u16, Value)> {
+    /// Opens the transport: unix socket, plain TCP or TLS.
+    async fn connect(&self) -> Result<(Box<dyn Io>, String)> {
         match &self.target {
             Target::Unix(p) => {
                 let s = tokio::net::UnixStream::connect(p)
                     .await
                     .with_context(|| format!("connecting to {}", p.display()))?;
-                self.exchange(s, "localhost", method, path, body).await
+                Ok((Box::new(s), "localhost".into()))
             }
             Target::Tcp { tls, host, port } => {
                 let s = tokio::net::TcpStream::connect((host.as_str(), *port))
                     .await
                     .with_context(|| format!("connecting to {host}:{port}"))?;
                 if !*tls {
-                    return self.exchange(s, host, method, path, body).await;
+                    return Ok((Box::new(s), host.clone()));
                 }
                 let mut roots = rustls::RootCertStore::empty();
                 match &self.cafile {
@@ -122,9 +120,61 @@ impl Client {
                 let s = tokio_rustls::TlsConnector::from(Arc::new(cfg))
                     .connect(name, s)
                     .await?;
-                self.exchange(s, host, method, path, body).await
+                Ok((Box::new(s), host.clone()))
             }
         }
+    }
+
+    /// Returns (status, JSON body or Null).
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(u16, Value)> {
+        let (io, host) = self.connect().await?;
+        self.exchange(io, &host, method, path, body).await
+    }
+
+    /// Opens a websocket on `path` (the handshake carries the bearer
+    /// token like every other request). A refusal before the upgrade
+    /// returns its status and detail as the error.
+    pub async fn websocket(
+        &self,
+        path: &str,
+    ) -> Result<tokio_tungstenite::WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>> {
+        let (io, host) = self.connect().await?;
+        let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+        let mut rb = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header("host", host)
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header(
+                "sec-websocket-key",
+                tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+            );
+        if let Some(t) = &self.token {
+            rb = rb.header("authorization", format!("Bearer {t}"));
+        }
+        let resp = send.send_request(rb.body(Full::new(Bytes::new()))?).await?;
+        if resp.status().as_u16() != 101 {
+            let status = resp.status().as_u16();
+            let body = resp.into_body().collect().await?.to_bytes();
+            bail!("{status}: {}", String::from_utf8_lossy(&body));
+        }
+        let up = hyper::upgrade::on(resp).await?;
+        Ok(tokio_tungstenite::WebSocketStream::from_raw_socket(
+            TokioIo::new(up),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await)
     }
 
     async fn exchange<S>(

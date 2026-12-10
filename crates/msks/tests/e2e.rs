@@ -111,6 +111,16 @@ fn unix_socket_lifecycle() {
     let (ok, out, _) = run(&["health"]);
     assert!(ok && out.contains("\"status\": \"ok\""), "{out}");
 
+    // An events subscriber sees the whole lifecycle.
+    let mut ev = Command::new(env!("CARGO_BIN_EXE_msks"))
+        .args(["events", "--count", "7"])
+        .env("MSKSC_URL", &url)
+        .env_remove("MSKSC_TOKEN")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+
     let kernel = dir.join("vmlinux");
     let args = [
         "create",
@@ -143,6 +153,37 @@ fn unix_socket_lifecycle() {
     assert!(ok && out.contains("deleted"), "{out}");
     let (ok, _, err) = run(&["info", "w1"]);
     assert!(!ok && err.contains("404"), "{err}");
+
+    let t0 = std::time::Instant::now();
+    while ev.try_wait().unwrap().is_none() && t0.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = ev.kill();
+    let mut frames = String::new();
+    std::io::Read::read_to_string(ev.stdout.as_mut().unwrap(), &mut frames).unwrap();
+    let kinds: Vec<String> = frames
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            match v["event"].as_str().unwrap() {
+                "workspace.status" => format!("status:{}", v["data"]["status"].as_str().unwrap()),
+                e => e.to_string(),
+            }
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "workspace.created",
+            "status:starting",
+            "status:running",
+            "status:stopping",
+            "status:stopped",
+            "status:created",
+            "workspace.removed"
+        ],
+        "{frames}"
+    );
 }
 
 #[test]

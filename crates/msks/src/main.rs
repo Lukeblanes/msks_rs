@@ -23,6 +23,12 @@ struct Cli {
 enum Cmd {
     /// Daemon health.
     Health,
+    /// Stream the daemon's event frames, one JSON line each.
+    Events {
+        /// Stop after this many frames.
+        #[arg(long)]
+        count: Option<usize>,
+    },
     /// Create a workspace.
     Create {
         name: String,
@@ -258,7 +264,11 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let c = Client::from_env()?;
     let ws = |w: &str, tail: &str| format!("/api/v1/workspaces/{w}{tail}");
+    if let Cmd::Events { count } = cli.cmd {
+        return events(&c, count).await;
+    }
     let out = match cli.cmd {
+        Cmd::Events { .. } => unreachable!(),
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,
         Cmd::Create {
             name,
@@ -463,6 +473,34 @@ async fn run(cli: Cli) -> Result<()> {
         },
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+async fn events(c: &Client, count: Option<usize>) -> Result<()> {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut sock = c.websocket("/api/v1/events").await?;
+    let mut seen = 0usize;
+    while let Some(m) = sock.next().await {
+        match m? {
+            Message::Text(t) => {
+                println!("{t}");
+                seen += 1;
+                if count.is_some_and(|n| seen >= n) {
+                    break;
+                }
+            }
+            Message::Close(f) => {
+                if let Some(f) = f
+                    && u16::from(f.code) == 4401
+                {
+                    bail!("unauthorized (4401)");
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 

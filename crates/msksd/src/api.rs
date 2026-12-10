@@ -26,6 +26,7 @@ pub struct AppState {
     pub host_name: String,
     /// Serializes image imports and renames (the catalog swaps directories).
     pub catalog_lock: tokio::sync::Mutex<()>,
+    pub hub: Arc<crate::events::EventHub>,
 }
 
 /// An error answered as `{"detail": ...}` like FastAPI's.
@@ -93,6 +94,7 @@ pub(crate) async fn db<T: Send + 'static>(
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/events", get(crate::events::events_ws))
         .route("/api/v1/tokens", post(create_token).get(list_tokens))
         .route("/api/v1/tokens/{id}", delete(revoke_token))
         .route("/api/v1/create-defaults", get(create_defaults))
@@ -456,7 +458,14 @@ async fn create_workspace(
     };
     let created = db(&st, move |s| s.create_workspace(&row)).await;
     match created {
-        Ok(w) => Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response()),
+        Ok(w) => {
+            st.hub.publish(
+                "workspace.created",
+                json!({"id": w.id, "name": w.name}),
+                Some(w.owner_uid),
+            );
+            Ok((StatusCode::CREATED, Json(ws_json(&st, &w))).into_response())
+        }
         Err(e) => {
             // The row never landed: do not leave its artifacts behind.
             let _ = st.driver.cleanup(&id).await;
@@ -538,6 +547,8 @@ async fn set_mounts(
     let (id, v) = (w.id.clone(), mounts_value(&mounts));
     db(&st, move |s| s.set_mounts(&id, &v)).await?;
     let fresh = workspace_or_404(&st, w.id.clone(), scope.0).await?;
+    st.hub
+        .publish("workspace.mounts", json!({"id": w.id}), Some(w.owner_uid));
     Ok(Json(ws_json(&st, &fresh)))
 }
 
@@ -634,6 +645,11 @@ async fn rename_workspace(
         }
     }
     let fresh = workspace_or_404(&st, w.id.clone(), scope.0).await?;
+    st.hub.publish(
+        "workspace.renamed",
+        json!({"id": w.id, "name": b.name}),
+        Some(w.owner_uid),
+    );
     Ok(Json(ws_json(&st, &fresh)))
 }
 
@@ -669,9 +685,15 @@ fn spec_for(st: &AppState, w: &Workspace) -> VmSpec {
     spec
 }
 
-async fn announce(st: &Arc<AppState>, id: &str, status: &str) -> ApiResult<()> {
-    let (id, status) = (id.to_string(), status.to_string());
-    db(st, move |s| s.set_status(&id, &status)).await
+async fn announce(st: &Arc<AppState>, w: &Workspace, status: &str) -> ApiResult<()> {
+    let (id, s2) = (w.id.clone(), status.to_string());
+    db(st, move |s| s.set_status(&id, &s2)).await?;
+    st.hub.publish(
+        "workspace.status",
+        json!({"id": w.id, "status": status}),
+        Some(w.owner_uid),
+    );
+    Ok(())
 }
 
 async fn start_workspace(
@@ -681,7 +703,7 @@ async fn start_workspace(
 ) -> ApiResult<Json<Value>> {
     let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
-    announce(&st, &w.id, "starting").await?;
+    announce(&st, &w, "starting").await?;
     let plan = mount_plan(&st, &w);
     for issue in &plan.issues {
         tracing::warn!(
@@ -701,14 +723,14 @@ async fn start_workspace(
         db(&st, move |s| s.bump_seed_epoch(&id)).await?;
     }
     if let Err(e) = st.driver.launch(&spec).await {
-        announce(&st, &w.id, &w.status).await?;
+        announce(&st, &w, &w.status).await?;
         return Err(e.into());
     }
     let (id, attached) = (w.id.clone(), mounts_value(&spec.mounts));
     db(&st, move |s| s.set_attached_mounts(&id, &attached)).await?;
     let (id, cpus, mem, root) = (w.id.clone(), w.cpus, w.mem_mib, w.root_mib);
     db(&st, move |s| s.set_booted_sizes(&id, cpus, mem, root)).await?;
-    announce(&st, &w.id, "running").await?;
+    announce(&st, &w, "running").await?;
     Ok(Json(json!({"id": w.id, "status": "running"})))
 }
 
@@ -719,12 +741,12 @@ async fn stop_workspace(
 ) -> ApiResult<Json<Value>> {
     let w = workspace_or_404(&st, r, scope.0).await?;
     host_mismatch(&st, &w)?;
-    announce(&st, &w.id, "stopping").await?;
+    announce(&st, &w, "stopping").await?;
     if let Err(e) = st.driver.shutdown(&w.id, None).await {
-        announce(&st, &w.id, &w.status).await?;
+        announce(&st, &w, &w.status).await?;
         return Err(e.into());
     }
-    announce(&st, &w.id, "stopped").await?;
+    announce(&st, &w, "stopped").await?;
     Ok(Json(json!({"id": w.id, "status": "stopped"})))
 }
 
@@ -739,7 +761,7 @@ async fn reset_workspace(
         st.driver.kill(&w.id).await?;
     }
     st.driver.reset(&w.id).await?;
-    announce(&st, &w.id, "created").await?;
+    announce(&st, &w, "created").await?;
     Ok(Json(json!({"id": w.id, "status": "created"})))
 }
 
@@ -756,6 +778,11 @@ async fn delete_workspace(
     st.driver.cleanup(&w.id).await?;
     let id = w.id.clone();
     db(&st, move |s| s.delete_workspace(&id)).await?;
+    st.hub.publish(
+        "workspace.removed",
+        json!({"id": w.id, "name": w.name}),
+        Some(w.owner_uid),
+    );
     Ok(Json(json!({"deleted": w.id})))
 }
 

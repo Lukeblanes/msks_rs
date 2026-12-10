@@ -5,6 +5,7 @@
 mod api;
 mod auth;
 mod clone;
+mod events;
 mod images_api;
 mod resize;
 mod server;
@@ -156,6 +157,7 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     msks_images::sweep_crash_leftovers(&vmm.state_dir);
     let state = Arc::new(api::AppState {
         catalog_lock: tokio::sync::Mutex::new(()),
+        hub: events::EventHub::new(),
         store,
         driver: make_driver(vmm.clone(), env)?,
         vmm,

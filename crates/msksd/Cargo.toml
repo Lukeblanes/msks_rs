@@ -12,7 +12,7 @@ msks-vmm.workspace = true
 msks-store.workspace = true
 msks-images.workspace = true
 msks-net.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
