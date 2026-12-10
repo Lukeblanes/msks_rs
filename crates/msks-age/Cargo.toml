@@ -1,0 +1,16 @@
+[package]
+name = "msks-age"
+description = "age (ssh-ed25519 / ssh-rsa) encryption helpers for msks-rs secrets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+age = { version = "0.11", features = ["ssh"] }
+sha2 = "0.10"
+hex = "0.4"
+thiserror.workspace = true
+
+[lints]
+workspace = true
