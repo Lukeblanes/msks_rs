@@ -11,6 +11,8 @@ msks-core.workspace = true
 msks-net.workspace = true
 tracing.workspace = true
 libc.workspace = true
+sha2 = "0.10"
+hex = "0.4"
 serde_json.workspace = true
 tokio.workspace = true
 

@@ -914,10 +914,12 @@ dependencies = [
 name = "msks-vmm"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "libc",
  "msks-core",
  "msks-net",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

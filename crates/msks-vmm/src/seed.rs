@@ -7,10 +7,11 @@
 //! subsystems (the interceptor CA, the LLM proxy environment and the
 //! host-share mounts) ride the `extra` argument of [`seed_script`].
 
+use msks_core::mounts;
 use msks_core::settings::VmmSettings;
 use msks_core::spec::VmSpec;
 use msks_core::{MicrovmError, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::paths;
 
@@ -289,15 +290,81 @@ fn multipart_document(operator: &str, script: &str) -> String {
     )
 }
 
-/// Build the seed disk for `spec` if it wants one and none exists yet.
-/// Returns whether a seed was written. `extra` carries the blocks of
-/// subsystems that come later (CA, LLM environment, mounts).
-pub async fn ensure_seed(spec: &VmSpec, settings: &VmmSettings, extra: &str) -> Result<bool> {
+const MOUNTS_MARK: &str = "seed-mounts.sha";
+
+fn mounts_mark(dir: &Path) -> PathBuf {
+    dir.join(MOUNTS_MARK)
+}
+
+/// Blocks of the subsystems that ride the seed (mounts now; CA and LLM
+/// environment come later). `with_prune` bakes the empty mounts block so
+/// the last mount's units are removed on a renewal.
+fn seed_extra(spec: &VmSpec, with_prune: bool) -> String {
+    if spec.mounts.is_empty() && !with_prune {
+        String::new()
+    } else {
+        mounts::mounts_seed_block(&spec.mounts)
+    }
+}
+
+/// Whether the baked mount set differs from the spec's: a present marker
+/// speaks plainly; an absent one is stale only when there are mounts.
+fn mounts_stale(dir: &Path, fingerprint: &str) -> bool {
+    match std::fs::read_to_string(mounts_mark(dir)) {
+        Ok(m) => m != fingerprint,
+        Err(_) => !fingerprint.is_empty(),
+    }
+}
+
+/// Whether the next [`ensure_seed`] bakes or renews the seed. The caller
+/// bumps the row's seed epoch before it does.
+pub fn seed_bake_pending(spec: &VmSpec, settings: &VmmSettings) -> bool {
+    let seed = paths::seed_path(&settings.state_dir, &spec.workspace_id);
+    if seed.is_file() {
+        let dir = seed.parent().unwrap_or(Path::new("."));
+        return mounts_stale(dir, &mounts::mounts_fingerprint(&spec.mounts));
+    }
+    seed_wanted(spec, &seed_extra(spec, false))
+}
+
+/// The instance-id suffix a renewal pins: keyed to the mount set and the
+/// seed epoch so cloud-init re-runs the (idempotent) seed script.
+pub fn renewal_suffix(mounts_fp: &str, seed_epoch: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"");
+    h.update([0u8]);
+    h.update(mounts_fp.as_bytes());
+    h.update([0u8]);
+    h.update(seed_epoch.to_string().as_bytes());
+    hex::encode(h.finalize())[..12].to_string()
+}
+
+/// Build the seed disk if it wants one and none exists, or renew an
+/// existing one whose baked mount set drifted. Returns whether a seed
+/// was written.
+pub async fn ensure_seed(spec: &VmSpec, settings: &VmmSettings) -> Result<bool> {
     let target = paths::seed_path(&settings.state_dir, &spec.workspace_id);
-    if !seed_wanted(spec, extra) || target.is_file() {
+    let fp = mounts::mounts_fingerprint(&spec.mounts);
+    if target.is_file() {
+        let dir = target.parent().unwrap_or(Path::new("."));
+        if !mounts_stale(dir, &fp) {
+            return Ok(false);
+        }
+        let suffix = renewal_suffix(&fp, spec.seed_epoch);
+        let extra = seed_extra(spec, true);
+        create_seed(spec, settings, &extra, &target, Some(&suffix)).await?;
+        std::fs::write(mounts_mark(dir), &fp).map_err(io)?;
+        return Ok(true);
+    }
+    let extra = seed_extra(spec, false);
+    if !seed_wanted(spec, &extra) {
         return Ok(false);
     }
-    create_seed(spec, settings, extra, &target).await?;
+    create_seed(spec, settings, &extra, &target, None).await?;
+    if let Some(dir) = target.parent() {
+        std::fs::write(mounts_mark(dir), &fp).map_err(io)?;
+    }
     Ok(true)
 }
 
@@ -306,6 +373,7 @@ pub async fn create_seed(
     settings: &VmmSettings,
     extra: &str,
     target: &Path,
+    instance_suffix: Option<&str>,
 ) -> Result<()> {
     let user_data = compose_user_data(spec, extra)?
         .ok_or_else(|| MicrovmError::failed("seed requested with nothing to carry"))?;
@@ -316,7 +384,7 @@ pub async fn create_seed(
     let stage = dir.join(format!(".seed-stage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir(&stage).map_err(io)?;
-    let r = build(spec, settings, &user_data, &stage, target).await;
+    let r = build(spec, settings, &user_data, &stage, target, instance_suffix).await;
     let _ = std::fs::remove_dir_all(&stage);
     r
 }
@@ -331,11 +399,12 @@ async fn build(
     user_data: &str,
     stage: &Path,
     target: &Path,
+    instance_suffix: Option<&str>,
 ) -> Result<()> {
     std::fs::write(stage.join("user-data"), user_data).map_err(io)?;
     std::fs::write(
         stage.join("meta-data"),
-        seed_metadata(&spec.workspace_id, spec.name.as_deref(), None),
+        seed_metadata(&spec.workspace_id, spec.name.as_deref(), instance_suffix),
     )
     .map_err(io)?;
     let out = tokio::process::Command::new(&settings.mkisofs)
@@ -437,5 +506,61 @@ mod tests {
             seed_metadata("id1", None, Some("r2")),
             "instance-id: id1-r2\nlocal-hostname: id1\n"
         );
+    }
+
+    #[tokio::test]
+    async fn mount_set_bakes_renews_and_prunes() {
+        if std::process::Command::new("mkisofs")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("mkisofs missing; skipped");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let settings = VmmSettings {
+            state_dir: d.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mut s = spec();
+        let m = mounts::MountSpec {
+            host: "/srv/a".into(),
+            guest: "/mnt/a".into(),
+            mode: "rw".into(),
+        };
+        // nothing rides: no seed, nothing pending
+        assert!(!seed_bake_pending(&s, &settings));
+        assert!(!ensure_seed(&s, &settings).await.unwrap());
+        s.mounts = vec![m.clone()];
+        assert!(seed_bake_pending(&s, &settings));
+        assert!(ensure_seed(&s, &settings).await.unwrap());
+        let dir = paths::vm_dir(&settings.state_dir, &s.workspace_id);
+        let fp = mounts::mounts_fingerprint(&s.mounts);
+        assert_eq!(std::fs::read_to_string(dir.join(MOUNTS_MARK)).unwrap(), fp);
+        // unchanged set: no rebuild
+        assert!(!seed_bake_pending(&s, &settings));
+        assert!(!ensure_seed(&s, &settings).await.unwrap());
+        // another set renews
+        s.mounts = vec![mounts::MountSpec {
+            guest: "/mnt/b".into(),
+            ..m
+        }];
+        assert!(seed_bake_pending(&s, &settings));
+        assert!(ensure_seed(&s, &settings).await.unwrap());
+        // the last mount going away bakes the prune-only block
+        s.mounts.clear();
+        assert!(seed_bake_pending(&s, &settings));
+        assert!(ensure_seed(&s, &settings).await.unwrap());
+        assert_eq!(std::fs::read_to_string(dir.join(MOUNTS_MARK)).unwrap(), "");
+        assert!(!ensure_seed(&s, &settings).await.unwrap());
+    }
+
+    #[test]
+    fn renewal_suffix_moves_with_epoch_and_set() {
+        let a = renewal_suffix("fp", 1);
+        assert_eq!(a.len(), 12);
+        assert_ne!(a, renewal_suffix("fp", 2));
+        assert_ne!(a, renewal_suffix("fq", 1));
     }
 }
