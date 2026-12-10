@@ -208,6 +208,9 @@ corta con el usuario.
 - Cuotas y reporte de almacenamiento, clonado.
 - Comprobación: importar la imagen publicada y arrancarla.
 
+**Estado fase 3 (cerrada):** hecho y probado con `fake-ch` y herramientas reales (`qemu-img`, `mkfs.ext4`, `resize2fs`, `mkisofs`): catálogo e import de imágenes (archivo local; gz), storage, rename, PUT/PATCH 405, `?owner=`, clone, resize, GET/PUT de home y root, semilla cidata (clave, usuario, zona horaria, payload).
+Queda fuera, asignado: URL como origen de imagen y zstd (fase 9); tests de xz/bz2 (fase 9); rebase del overlay importado sobre la base actual (hoy solo se acepta con la misma base; fase 9); comandos CLI para home/root (fase 5, con el cliente de streaming); renovación de la semilla y marcas `seed-ca.sha`/`seed-mounts.sha`, bloques CA, LLM y mounts de la semilla (fases 5, 7 y 8, vía el parámetro `extra` de `seed.rs`); eventos `image.changed`/`workspace.*` (fase 5).
+
 ### Fase 4: red del guest
 - `msks-net`: tap, nftables por VM, NAT, DHCP, DNS (`host.msks`, `secretprobe.msks`).
 - Modo `allow` primero.
