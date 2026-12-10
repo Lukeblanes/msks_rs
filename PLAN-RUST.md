@@ -290,6 +290,8 @@ Orden de trabajo de la fase 7: (1) motor de política común (reglas, comodines,
 - `ratatui`: árbol de workspaces, secretos, imágenes, decider. Navegación espacial
   (sin trampas de foco), como exige `AGENTS.md` del original.
 
+**Estado fase 11 (EN CURSO, sin compilar):** decisión: GUI con `iced` 0.13 (renderer `tiny-skia`, sin wgpu, para gastar menos memoria) como feature opcional `gui` de la crate `msks` (`msks gui`), reutilizando `Client` y `tui::rows_from_json`. Hecho, sin compilar nunca: `crates/msks/Cargo.toml` (dependencia opcional `iced` + feature `gui`; `Cargo.lock` ya resuelto con ella) y `crates/msks/src/gui.rs` (pestañas, lista, Start/Stop, refresco cada 3 s, 2 tests). Falta: (1) declarar `#[cfg(feature = "gui")] mod gui;` y el subcomando `Gui` en `main.rs` (con `#[cfg]`); (2) compilar con `cargo check -p msks --features gui` (una sola orden, `timeout` largo, jobs=1: iced es pesado, vigilar la memoria; si no cabe, pedir al usuario que lo compile) y arreglar la API de iced si difiere; (3) tests y clippy con la feature; (4) páginas pendientes: secretos con mint/renew/revoke, imágenes, panel decider (consentimiento pendiente), terminales; (5) anotar lo comprobado y avisar a coordinación. Sin probar nunca en pantalla real (este entorno no tiene display).
+
 ### Fase 11: GUI (la última)
 - Elección de toolkit según lo que pida el usuario.
 - Páginas de workspaces, secretos, imágenes, decider y terminales.
