@@ -277,6 +277,8 @@ Orden de trabajo de la fase 7: (1) motor de política común (reglas, comodines,
 - Router OpenAI-compatible y Anthropic, tokens por workspace.
 - Comprobación: un harness del guest llama al LLM sin tener la clave.
 
+**Estado fase 9 (hecha, sin probar en un host real):** `crates/msksd/src/host.rs`: `msksd doctor` (filas ✓/⚠/✗ con pistas apt/dnf, código de salida ≠0 con errores) y `msksd setup` (`--dry-run`, `--uplink`, `--root` para preparar un árbol; usuario `msksd`, grupo `msks`, unidad, sysctl, módulos, config que se conserva, descarga de cloud-hypervisor con sha256; `--uninstall`); en NixOS `setup` solo remite al módulo. SIGHUP relee la config y cambia la lista de modelos LLM (`Llm::set_models`; el resto de ajustes sigue pidiendo reinicio). `dist/msksd.service` y `dist/nixos/module.nix`. Probado: tests de `host::` con un host falso y modo `--root`, doctor y `setup --dry-run` con el binario, test de `set_models`. No probado: `setup` real (root, apt, systemctl), Fedora, el módulo NixOS (sin `nix`; escrito a ciegas), que SIGHUP llegue desde systemd. Diferido: importar imágenes por URL/zstd, tests xz/bz2, rebase del overlay, `virtiofsd-as`, reglas por distro, proxy ascendente HTTP/SOCKS, recarga en caliente de reglas de egress.
+
 ### Fase 9: operación del host
 - `msksd setup` (Debian/Fedora), `msksd doctor`, unidad systemd, recarga SIGHUP,
   módulo NixOS.

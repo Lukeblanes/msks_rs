@@ -1,0 +1,31 @@
+[Unit]
+Description=msks daemon (workspaces as cloud-hypervisor microvms)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=msksd
+Group=msksd
+SupplementaryGroups=msks kvm
+AmbientCapabilities=cap_net_admin cap_net_bind_service
+CapabilityBoundingSet=cap_net_admin cap_net_bind_service cap_setgid cap_setpcap cap_setuid
+ExecStart="/usr/local/bin/msksd"
+ExecReload=/bin/kill -HUP $MAINPID
+Environment=MSKSD_EGRESS_ENABLED=true
+# Environment=MSKSD_EGRESS_UPLINK=eth0
+Environment=MSKSD_SOCKET=/run/msks/msksd.sock
+Environment=MSKSD_SOCKET_GROUP=msks
+Environment=MSKSD_STATE_DIR=/var/lib/msksd
+StateDirectory=msksd
+RuntimeDirectory=msks
+KillMode=mixed
+Restart=always
+RestartSec=1
+TimeoutStopSec=180s
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
