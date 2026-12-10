@@ -105,7 +105,53 @@ CREATE TABLE IF NOT EXISTS workspaces (
     updated_at DATETIME NOT NULL,
     CONSTRAINT uq_workspaces_owner_name UNIQUE (owner_uid, name)
 );
+CREATE TABLE IF NOT EXISTS workspace_proxies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id VARCHAR NOT NULL,
+    direction VARCHAR NOT NULL,
+    listen_host TEXT,
+    listen_port INTEGER NOT NULL,
+    target_host TEXT,
+    target_port INTEGER NOT NULL,
+    label TEXT,
+    created_at DATETIME NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_workspace_proxies_workspace_id ON workspace_proxies (workspace_id);
 ";
+
+/// A proxy row to insert or rewrite.
+pub struct ProxyIn {
+    pub workspace_id: String,
+    pub direction: String,
+    pub listen_host: Option<String>,
+    pub listen_port: u16,
+    pub target_host: Option<String>,
+    pub target_port: u16,
+    pub label: Option<String>,
+}
+
+const PROXY_SELECT: &str = "SELECT id, workspace_id, direction, listen_host, listen_port, \
+    target_host, target_port, label, created_at FROM workspace_proxies";
+
+fn proxy_row(r: &Row) -> rusqlite::Result<Value> {
+    let created: String = r.get(8)?;
+    Ok(json!({
+        "id": r.get::<_, i64>(0)?,
+        "workspace_id": r.get::<_, String>(1)?,
+        "direction": r.get::<_, String>(2)?,
+        "listen_host": r.get::<_, Option<String>>(3)?,
+        "listen_port": r.get::<_, i64>(4)?,
+        "target_host": r.get::<_, Option<String>>(5)?,
+        "target_port": r.get::<_, i64>(6)?,
+        "label": r.get::<_, Option<String>>(7)?,
+        "created_at": iso(&created),
+    }))
+}
+
+fn proxy_by_id(db: &Connection, id: i64) -> rusqlite::Result<Option<Value>> {
+    db.query_row(&format!("{PROXY_SELECT} WHERE id = ?1"), [id], proxy_row)
+        .optional()
+}
 
 /// SQLAlchemy's naive-UTC `DateTime` text form.
 pub fn now_text() -> String {
@@ -564,10 +610,76 @@ impl Store {
     }
 
     pub fn delete_workspace(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .db()
-            .execute("DELETE FROM workspaces WHERE id = ?1", [id])?
-            > 0)
+        let db = self.db();
+        db.execute(
+            "DELETE FROM workspace_proxies WHERE workspace_id = ?1",
+            [id],
+        )?;
+        Ok(db.execute("DELETE FROM workspaces WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn create_proxy(&self, p: &ProxyIn) -> Result<Value> {
+        let db = self.db();
+        db.execute(
+            "INSERT INTO workspace_proxies (workspace_id, direction, listen_host, listen_port, \
+             target_host, target_port, label, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                p.workspace_id,
+                p.direction,
+                p.listen_host,
+                p.listen_port,
+                p.target_host,
+                p.target_port,
+                p.label,
+                now_text()
+            ],
+        )?;
+        let id = db.last_insert_rowid();
+        Ok(proxy_by_id(&db, id)?.unwrap_or(Value::Null))
+    }
+
+    /// Every proxy row (all workspaces), or one workspace's, by id.
+    pub fn list_proxies(&self, workspace: Option<&str>) -> Result<Vec<Value>> {
+        let db = self.db();
+        let mut st = db.prepare(&format!(
+            "{PROXY_SELECT} WHERE (?1 IS NULL OR workspace_id = ?1) ORDER BY id"
+        ))?;
+        Ok(st
+            .query_map([workspace], proxy_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_proxy(&self, workspace: &str, id: i64) -> Result<Option<Value>> {
+        Ok(proxy_by_id(&self.db(), id)?.filter(|v| v["workspace_id"] == workspace))
+    }
+
+    pub fn update_proxy(&self, id: i64, p: &ProxyIn) -> Result<Option<Value>> {
+        let db = self.db();
+        let n = db.execute(
+            "UPDATE workspace_proxies SET direction=?1, listen_host=?2, listen_port=?3, \
+             target_host=?4, target_port=?5, label=?6 WHERE id=?7 AND workspace_id=?8",
+            params![
+                p.direction,
+                p.listen_host,
+                p.listen_port,
+                p.target_host,
+                p.target_port,
+                p.label,
+                id,
+                p.workspace_id
+            ],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(proxy_by_id(&db, id)?)
+    }
+
+    pub fn delete_proxy(&self, workspace: &str, id: i64) -> Result<bool> {
+        Ok(self.db().execute(
+            "DELETE FROM workspace_proxies WHERE id=?1 AND workspace_id=?2",
+            params![id, workspace],
+        )? > 0)
     }
 
     /// Rows currently marked running (for the daemon's restart reconciliation).
