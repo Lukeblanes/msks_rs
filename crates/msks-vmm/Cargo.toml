@@ -8,6 +8,8 @@ authors.workspace = true
 
 [dependencies]
 msks-core.workspace = true
+msks-net.workspace = true
+tracing.workspace = true
 libc.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

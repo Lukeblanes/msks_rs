@@ -73,6 +73,18 @@ fn load_spec(path: &PathBuf) -> Result<VmSpec> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
+/// The VMM driver, with guest egress when `MSKSD_EGRESS_ENABLED=true`.
+fn make_driver(vmm: VmmSettings, env: &msks_core::settings::Env) -> Result<LocalCloudHypervisor> {
+    let net = msks_core::settings::NetSettings::from_env(env).map_err(anyhow::Error::msg)?;
+    let state_dir = vmm.state_dir.clone();
+    let driver = LocalCloudHypervisor::new(vmm);
+    Ok(if net.enabled {
+        driver.with_net(msks_net::manager::NetManager::new(net, state_dir))
+    } else {
+        driver
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -83,7 +95,7 @@ async fn main() -> Result<()> {
         None | Some(Cmd::Serve) => return serve(&env).await,
         Some(Cmd::Vm { action }) => action,
     };
-    let driver = LocalCloudHypervisor::new(settings);
+    let driver = make_driver(settings, &env)?;
     match action {
         VmCmd::Prepare { spec } => driver.prepare(&load_spec(&spec)?).await?,
         VmCmd::Start { spec } => driver.launch(&load_spec(&spec)?).await?,
@@ -145,7 +157,7 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     let state = Arc::new(api::AppState {
         catalog_lock: tokio::sync::Mutex::new(()),
         store,
-        driver: LocalCloudHypervisor::new(vmm.clone()),
+        driver: make_driver(vmm.clone(), env)?,
         vmm,
         host_name: hostname(),
         server,

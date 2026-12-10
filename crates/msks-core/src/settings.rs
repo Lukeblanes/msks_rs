@@ -437,19 +437,16 @@ impl NetSettings {
                 "MSKSD_EGRESS_MODE must be one of {EGRESS_MODES:?}, got {mode:?}"
             ));
         }
-        let consent_timeout = get_f64(
-            env,
-            "MSKSD_EGRESS_CONSENT_TIMEOUT_S",
-            d.consent_timeout_s,
-        )?;
+        let consent_timeout = get_f64(env, "MSKSD_EGRESS_CONSENT_TIMEOUT_S", d.consent_timeout_s)?;
         if consent_timeout <= 0.0 {
             return Err(format!(
                 "MSKSD_EGRESS_CONSENT_TIMEOUT_S must be positive, got {consent_timeout}"
             ));
         }
         let pool_s = get(env, "MSKSD_EGRESS_SUBNET", &d.pool.to_string());
-        let pool = Ipv4Net::parse(&pool_s)
-            .ok_or_else(|| format!("MSKSD_EGRESS_SUBNET must be an IPv4 network, got {pool_s:?}"))?;
+        let pool = Ipv4Net::parse(&pool_s).ok_or_else(|| {
+            format!("MSKSD_EGRESS_SUBNET must be an IPv4 network, got {pool_s:?}")
+        })?;
         if pool.prefix > 30 {
             return Err(format!(
                 "MSKSD_EGRESS_SUBNET must hold at least one /30, got {pool_s:?}"

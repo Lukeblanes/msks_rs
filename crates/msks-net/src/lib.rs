@@ -6,6 +6,7 @@ pub mod alloc;
 pub mod dhcp;
 pub mod dns;
 pub mod dnsmsg;
+pub mod manager;
 pub mod nft;
 pub mod sock;
 pub mod tools;

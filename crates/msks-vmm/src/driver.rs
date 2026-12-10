@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use crate::artifacts::ensure_artifacts;
 use crate::chapi::CloudHypervisorApi;
-use crate::config::{disk_entries, map_ch_state, vm_config};
+use crate::config::{NetAttachment, disk_entries, map_ch_state, vm_config};
 use crate::paths::{self, MAX_SOCKET_PATH};
 use crate::procs;
 
@@ -32,6 +32,7 @@ pub struct LocalCloudHypervisor {
     settings: VmmSettings,
     locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     children: std::sync::Mutex<HashMap<String, Child>>,
+    net: Option<Arc<msks_net::manager::NetManager>>,
 }
 
 impl LocalCloudHypervisor {
@@ -40,7 +41,14 @@ impl LocalCloudHypervisor {
             settings,
             locks: Default::default(),
             children: Default::default(),
+            net: None,
         }
+    }
+
+    /// Serve guest egress through `net` (workspaces with `egress` get a NIC).
+    pub fn with_net(mut self, net: Arc<msks_net::manager::NetManager>) -> Self {
+        self.net = Some(net);
+        self
     }
 
     pub fn settings(&self) -> &VmmSettings {
@@ -104,7 +112,23 @@ impl LocalCloudHypervisor {
             let _ = std::fs::remove_file(p);
         }
         ensure_artifacts(spec, &self.settings).await?;
-        let mut child = self.spawn(&sock, &paths::log_file(&self.settings.state_dir, id))?;
+        let nic = match (&self.net, spec.egress) {
+            (Some(n), true) => {
+                let a = n.attach(id).await?;
+                Some(NetAttachment {
+                    tap: a.tap,
+                    mac: a.mac,
+                })
+            }
+            _ => None,
+        };
+        let mut child = match self.spawn(&sock, &paths::log_file(&self.settings.state_dir, id)) {
+            Ok(c) => c,
+            Err(e) => {
+                self.net_detach(id).await;
+                return Err(e);
+            }
+        };
         let pid = child.id();
         if let Some(pid) = pid {
             std::fs::write(
@@ -113,10 +137,11 @@ impl LocalCloudHypervisor {
             )?;
         }
         let r = self
-            .configure_and_boot(spec, &mut child, &sock, &console)
+            .configure_and_boot(spec, &mut child, &sock, &console, nic.as_ref())
             .await;
         if let Err(e) = r {
             let _ = child.kill().await;
+            self.net_detach(id).await;
             let _ = std::fs::remove_file(paths::pid_file(&self.settings.state_dir, id));
             let tail = log_tail(&paths::log_file(&self.settings.state_dir, id), 400);
             return Err(match tail {
@@ -163,6 +188,7 @@ impl LocalCloudHypervisor {
         child: &mut Child,
         sock: &Path,
         console: &Path,
+        nic: Option<&NetAttachment>,
     ) -> Result<()> {
         let deadline =
             Instant::now() + Duration::from_secs_f64(self.settings.socket_wait_timeout_s);
@@ -185,7 +211,7 @@ impl LocalCloudHypervisor {
         }
         let api = CloudHypervisorApi::new(sock, self.settings.request_timeout_s);
         let disks = disk_entries(&self.settings.state_dir, &spec.workspace_id);
-        let cfg = vm_config(spec, disks, Some(console), None, &[], self.settings.nested);
+        let cfg = vm_config(spec, disks, Some(console), nic, &[], self.settings.nested);
         api.create(&cfg).await?;
         api.boot().await
     }
@@ -246,14 +272,14 @@ impl LocalCloudHypervisor {
         let _g = lock.lock().await;
         if !self.vmm_alive(id) {
             self.take_child(id);
-            self.clear_runtime(id);
+            self.clear_runtime(id).await;
             return Ok(());
         }
         let timeout = timeout_s.unwrap_or(self.settings.shutdown_timeout_s);
         let deadline = Instant::now() + Duration::from_secs_f64(timeout);
         self.graceful_guest_down(id, deadline).await?;
         self.terminate(id, deadline).await?;
-        self.clear_runtime(id);
+        self.clear_runtime(id).await;
         Ok(())
     }
 
@@ -334,10 +360,19 @@ impl LocalCloudHypervisor {
                 tokio::time::sleep(POLL).await;
             }
         }
-        self.clear_runtime(id);
+        self.clear_runtime(id).await;
     }
 
-    fn clear_runtime(&self, id: &str) {
+    async fn net_detach(&self, id: &str) {
+        if let Some(n) = &self.net
+            && let Err(e) = n.detach(id).await
+        {
+            tracing::warn!("network teardown for {id}: {e}");
+        }
+    }
+
+    async fn clear_runtime(&self, id: &str) {
+        self.net_detach(id).await;
         for p in [
             self.sock(id),
             paths::console_socket(&self.settings.state_dir, id),
