@@ -64,7 +64,7 @@ dump() {
   echo "---- guest console" >&2; tail -n 60 "$WORK/console.log" >&2 || true
   for f in "$STATE"/vms/*/vmm.log; do [ -f "$f" ] && { echo "---- $f" >&2; tail -n 30 "$f" >&2; }; done
 }
-cleanup() { [ -n "$DAEMON_PID" ] && kill "$DAEMON_PID" 2>/dev/null || true; pkill -f cloud-hypervisor 2>/dev/null || true; }
+cleanup() { [ -n "$DAEMON_PID" ] && kill "$DAEMON_PID" 2>/dev/null || true; pkill -f cloud-hypervisor 2>/dev/null || true; pkill -f 'tail -f .*/console-in-' 2>/dev/null || true; }
 trap cleanup EXIT
 
 fetch() { # url sha256 dest
@@ -99,9 +99,8 @@ cat > "$ROOT/etc/inittab" <<'EOF'
 ::sysinit:/bin/mount -t sysfs sys /sys
 ::sysinit:/bin/mount -t devtmpfs dev /dev
 ::sysinit:/bin/echo MSKS-GUEST-UP
-::sysinit:/bin/sh /selftest.sh
+::once:/bin/sh /selftest.sh
 ::respawn:/sbin/acpid -f
-ttyS0::respawn:/bin/sh
 ::ctrlaltdel:/sbin/poweroff
 EOF
 mkdir -p "$ROOT/etc/acpi"
@@ -143,6 +142,12 @@ wget -T 10 -q -O /dev/null http://example.com && echo NET-EGRESS-OK || echo NET-
 wget -T 5 -q -O /dev/null http://$HOSTIP:8099/ && echo NET-HOSTPORT-REACHABLE || echo NET-HOSTPORT-BLOCKED
 nslookup example.com 1.1.1.1 >/dev/null 2>&1 && echo NET-OUTSIDE-DNS-REACHABLE || echo NET-OUTSIDE-DNS-BLOCKED
 echo NET-DONE
+# The host writes the other VM's address on the console once both have leases.
+read -t 300 -r L </dev/console
+PEER=\${L#PEER=}
+echo "PEER-ADDR \$PEER"
+ping -c 2 -W 3 \$PEER >/dev/null 2>&1 && echo PEER-REACHABLE || echo PEER-BLOCKED
+echo PEER-DONE
 EOF
 chmod 755 "$ROOT/selftest.sh"
 # A listener on the container's own address: the guest must not reach it.
@@ -164,13 +169,22 @@ msks health | grep -q '"status": "ok"' || fail "health"
 
 step "create and start a real VM"
 SSHKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsksRealVmTestKeyNotARealKey0000000000 msks-test'
-msks create real1 --ssh-key "$SSHKEY" --kernel /cache/dl/vmlinux --rootfs "$WORK/rootfs.img" --cpus 1 --mem-mib 256 \
-  | grep -q '"status": "created"' || fail "create"
+create_vm() {  # name -> sets VMID
+  out=$(msks create "$1" --ssh-key "$SSHKEY" --kernel /cache/dl/vmlinux --rootfs "$WORK/rootfs.img" --cpus 1 --mem-mib 256)
+  echo "$out" | grep -q '"status": "created"' || fail "create $1"
+  VMID=$(echo "$out" | grep -o '"id": "[0-9a-f]*"' | head -n1 | grep -o '[0-9a-f]\{10\}')
+  [ -n "$VMID" ] || fail "no id in create output"
+}
 # The serial console socket only carries output while someone is connected:
-# attach as soon as it appears.
-( for _ in $(seq 1 300); do
-    s=$(ls "$STATE"/vms/*/console.sock 2>/dev/null | head -n1) && [ -S "$s" ] && break; sleep 0.1; done
-  exec socat -u "UNIX-CONNECT:$s" - ) >"$WORK/console.log" 2>&1 &
+# attach as soon as it appears. Input comes from the file console-in-<name>.
+attach_console() {  # name id log
+  : >"$WORK/console-in-$1"
+  ( for _ in $(seq 1 300); do
+      s="$STATE/vms/$2/console.sock"; [ -S "$s" ] && break; sleep 0.1; done
+    tail -f "$WORK/console-in-$1" | exec socat - "UNIX-CONNECT:$s" ) >"$3" 2>&1 &
+}
+create_vm real1; ID1=$VMID
+attach_console real1 "$ID1" "$WORK/console.log"
 msks start real1 | grep -q running || fail "start did not report running"
 for _ in $(seq 1 60); do grep -q MSKS-GUEST-UP "$WORK/console.log" && break; sleep 1; done
 grep -q 'Linux version' "$WORK/console.log" && echo "ok: kernel booted ($(grep -m1 'Linux version' "$WORK/console.log" | cut -c1-70))"
@@ -193,6 +207,26 @@ grep -q '^NET-EGRESS-OK' "$WORK/console.log" || fail "guest has no egress"
 grep -q '^NET-HOSTPORT-BLOCKED' "$WORK/console.log" || fail "guest reached a port on the host"
 grep -q '^NET-OUTSIDE-DNS-BLOCKED' "$WORK/console.log" || fail "guest reached an outside resolver"
 echo "ok: DHCP lease, host.msks, DNS, egress; host port and outside DNS blocked"
+
+step "two VMs: neither reaches the other"
+create_vm real2; ID2=$VMID
+attach_console real2 "$ID2" "$WORK/console2.log"
+msks start real2 | grep -q running || fail "start real2"
+for _ in $(seq 1 120); do grep -q '^NET-LEASE ' "$WORK/console2.log" && break; sleep 1; done
+IP1=$(grep -m1 '^NET-LEASE ' "$WORK/console.log" | sed 's/.*ip=\([0-9.]*\).*/\1/')
+IP2=$(grep -m1 '^NET-LEASE ' "$WORK/console2.log" | sed 's/.*ip=\([0-9.]*\).*/\1/')
+echo "real1=$IP1 real2=$IP2"
+[ -n "$IP1" ] && [ -n "$IP2" ] && [ "$IP1" != "$IP2" ] || fail "the two guests did not get distinct leases"
+echo "PEER=$IP2" >>"$WORK/console-in-real1"
+echo "PEER=$IP1" >>"$WORK/console-in-real2"
+for _ in $(seq 1 60); do
+  grep -q '^PEER-DONE' "$WORK/console.log" && grep -q '^PEER-DONE' "$WORK/console2.log" && break; sleep 1; done
+grep -E '^PEER-' "$WORK/console.log" "$WORK/console2.log" || true
+grep -q '^PEER-BLOCKED' "$WORK/console.log" || fail "real1 reached or could not test real2"
+grep -q '^PEER-BLOCKED' "$WORK/console2.log" || fail "real2 reached or could not test real1"
+echo "ok: neither guest could ping the other (note: a drop is also what a broken ping looks like; ping to the gateway is not a control since the input chain drops ICMP)"
+msks stop real2 | grep -q stopped || fail "stop real2"
+msks rm real2 | grep -q deleted || fail "rm real2"
 
 step "graceful stop (ACPI power button -> guest acpid -> poweroff)"
 msks stop real1 | grep -q stopped || fail "stop did not report stopped"
