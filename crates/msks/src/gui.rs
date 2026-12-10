@@ -6,7 +6,6 @@ use crate::tui::{TABS, rows_from_json};
 use hyper::Method;
 use iced::widget::{Column, button, column, row, scrollable, text};
 use iced::{Element, Subscription, Task};
-use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +24,9 @@ pub struct Gui {
     tab: usize,
     rows: Vec<Vec<String>>,
     sel: Option<usize>,
+    /// The workspace picked on the first tab, by id: Start/Stop act on it
+    /// and the egress tab shows its rules.
+    ws: Option<String>,
     status: String,
 }
 
@@ -61,6 +63,7 @@ impl Gui {
             tab: 0,
             rows: vec![],
             sel: None,
+            ws: None,
             status: String::new(),
         };
         let t = g.refresh();
@@ -68,20 +71,10 @@ impl Gui {
     }
 
     fn refresh(&self) -> Task<Msg> {
-        // The egress tab reads the workspace selected on the first tab; the
-        // selection is kept as an id, so remember it in `status` free form.
-        let Some(p) = path_for(self.tab, self.ws_id().as_deref()) else {
+        let Some(p) = path_for(self.tab, self.ws.as_deref()) else {
             return Task::none();
         };
         Task::perform(load(self.c.clone(), self.tab, p), |m| m)
-    }
-
-    fn ws_id(&self) -> Option<String> {
-        if self.tab == 0 {
-            self.sel.and_then(|i| self.rows.get(i)).map(|r| r[2].clone())
-        } else {
-            None
-        }
     }
 
     pub fn update(&mut self, m: Msg) -> Task<Msg> {
@@ -90,6 +83,11 @@ impl Gui {
                 self.tab = t;
                 self.rows.clear();
                 self.sel = None;
+                self.status = if t == 3 && self.ws.is_none() {
+                    "select a workspace first".into()
+                } else {
+                    String::new()
+                };
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -106,10 +104,13 @@ impl Gui {
             Msg::Loaded(..) => Task::none(),
             Msg::Select(i) => {
                 self.sel = Some(i);
+                if self.tab == 0 {
+                    self.ws = self.rows.get(i).map(|r| r[2].clone());
+                }
                 Task::none()
             }
             Msg::Act(verb) => {
-                let Some(id) = self.ws_id() else {
+                let Some(id) = self.ws.clone() else {
                     return Task::none();
                 };
                 let c = self.c.clone();
@@ -133,14 +134,17 @@ impl Gui {
     }
 
     pub fn view(&self) -> Element<'_, Msg> {
-        let tabs = TABS.iter().enumerate().fold(row![].spacing(6), |r, (i, n)| {
-            let label = if i == self.tab {
-                format!("[{n}]")
-            } else {
-                n.to_string()
-            };
-            r.push(button(text(label)).on_press(Msg::Tab(i)))
-        });
+        let tabs = TABS
+            .iter()
+            .enumerate()
+            .fold(row![].spacing(6), |r, (i, n)| {
+                let label = if i == self.tab {
+                    format!("[{n}]")
+                } else {
+                    n.to_string()
+                };
+                r.push(button(text(label)).on_press(Msg::Tab(i)))
+            });
         let mut list = Column::new().spacing(2);
         for (i, r) in self.rows.iter().enumerate() {
             let line = r.join("   ");
@@ -199,11 +203,32 @@ mod tests {
     fn stale_loads_are_ignored() {
         let c = Client::from_env().unwrap_or_else(|_| panic!("env"));
         let (mut g, _) = Gui::boot(c);
-        g.update(Msg::Loaded(2, Ok(vec![vec!["x".into()]])));
+        let _ = g.update(Msg::Loaded(2, Ok(vec![vec!["x".into()]])));
         assert!(g.rows.is_empty());
-        g.update(Msg::Loaded(0, Ok(vec![vec!["a".into(), "b".into(), "1".into()]])));
+        let _ = g.update(Msg::Loaded(
+            0,
+            Ok(vec![vec!["a".into(), "b".into(), "1".into()]]),
+        ));
         assert_eq!(g.rows.len(), 1);
-        g.update(Msg::Select(0));
-        assert_eq!(g.ws_id().as_deref(), Some("1"));
+        let _ = g.update(Msg::Select(0));
+        assert_eq!(g.ws.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn selected_workspace_survives_a_tab_switch() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let ws_row = vec!["a".into(), "running".into(), "w1".into()];
+        let _ = g.update(Msg::Loaded(0, Ok(vec![ws_row])));
+        let _ = g.update(Msg::Select(0));
+        let _ = g.update(Msg::Tab(3));
+        assert_eq!(
+            path_for(g.tab, g.ws.as_deref()).as_deref(),
+            Some("/api/v1/workspaces/w1/egress")
+        );
+        // Picking a row on another tab leaves the workspace alone.
+        let _ = g.update(Msg::Tab(1));
+        let _ = g.update(Msg::Loaded(1, Ok(vec![vec!["*/k".into(), "no".into()]])));
+        let _ = g.update(Msg::Select(0));
+        assert_eq!(g.ws.as_deref(), Some("w1"));
     }
 }
