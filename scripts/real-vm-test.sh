@@ -53,8 +53,8 @@ STATE=$WORK/state
 SOCK=$WORK/msksd.sock
 DAEMON_PID=
 dump() {
-  echo "---- msksd log" >&2; tail -n 40 "$WORK/msksd.log" 2>/dev/null >&2 || true
-  echo "---- guest console" >&2; tail -n 60 "$WORK/console.log" 2>/dev/null >&2 || true
+  echo "---- msksd log" >&2; tail -n 40 "$WORK/msksd.log" >&2 || true
+  echo "---- guest console" >&2; tail -n 60 "$WORK/console.log" >&2 || true
   for f in "$STATE"/vms/*/vmm.log; do [ -f "$f" ] && { echo "---- $f" >&2; tail -n 30 "$f" >&2; }; done
 }
 cleanup() { [ -n "$DAEMON_PID" ] && kill "$DAEMON_PID" 2>/dev/null || true; pkill -f cloud-hypervisor 2>/dev/null || true; }
@@ -96,7 +96,9 @@ cat > "$ROOT/etc/inittab" <<'EOF'
 ttyS0::respawn:/bin/sh
 ::ctrlaltdel:/sbin/poweroff
 EOF
-echo 'button/power .* /sbin/poweroff' > "$ROOT/etc/acpid.conf"
+mkdir -p "$ROOT/etc/acpi"
+printf '#!/bin/sh\n/sbin/poweroff\n' > "$ROOT/etc/acpi/power.sh"; chmod 755 "$ROOT/etc/acpi/power.sh"
+echo 'button/power power.sh' > "$ROOT/etc/acpid.conf"
 truncate -s 256M "$WORK/rootfs.img"
 mkfs.ext4 -q -F -d "$ROOT" "$WORK/rootfs.img"
 
