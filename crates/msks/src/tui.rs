@@ -61,7 +61,16 @@ pub fn rows_from_json(tab: usize, v: &Value) -> Vec<Vec<String>> {
                 } else {
                     ws.join(",")
                 };
-                vec![format!("{scope}/{}", s(w, "name")), s(w, "unlocked")]
+                vec![
+                    format!("{scope}/{}", s(w, "name")),
+                    // `GET /secrets` reports `locked`, not `unlocked`.
+                    if w["locked"] == true {
+                        "locked"
+                    } else {
+                        "open"
+                    }
+                    .into(),
+                ]
             }
             2 => vec![s(w, "name"), s(w, "size"), s(w, "id")],
             _ => vec![s(w, "name")],
@@ -268,9 +277,15 @@ mod tests {
     fn rows_per_tab() {
         let r = rows_from_json(
             1,
-            &json!([{"name":"k","workspaces":["w1","w2"],"unlocked":true}]),
+            &json!([{"name":"k","workspaces":["w1","w2"],"locked":true},{"name":"p","workspaces":[],"locked":false}]),
         );
-        assert_eq!(r, vec![vec!["w1,w2/k".to_string(), "true".into()]]);
+        assert_eq!(
+            r,
+            vec![
+                vec!["w1,w2/k".to_string(), "locked".into()],
+                vec!["*/p".to_string(), "open".into()]
+            ]
+        );
         assert_eq!(rows_from_json(0, &json!({})), Vec::<Vec<String>>::new());
     }
 
