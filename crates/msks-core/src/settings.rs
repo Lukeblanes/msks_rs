@@ -314,3 +314,208 @@ mod tests {
         assert_eq!(resolve_virtiofsd("/opt/vfsd"), "/opt/vfsd");
     }
 }
+
+/// The three egress modes (original: `spec.egress`).
+pub const EGRESS_MODES: [&str; 3] = ["static", "interactive", "allow"];
+
+/// An IPv4 network: base address and prefix length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv4Net {
+    pub addr: std::net::Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Ipv4Net {
+    /// Parse `a.b.c.d/n`; host bits must be zero (like Python's strict mode).
+    pub fn parse(s: &str) -> Option<Self> {
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, p.parse::<u8>().ok()?),
+            None => (s, 32),
+        };
+        if p > 32 {
+            return None;
+        }
+        let addr: std::net::Ipv4Addr = a.parse().ok()?;
+        let mask = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+        if u32::from(addr) & !mask != 0 {
+            return None;
+        }
+        Some(Self { addr, prefix: p })
+    }
+
+    pub fn num_addresses(&self) -> u64 {
+        1u64 << (32 - self.prefix as u32)
+    }
+}
+
+impl std::fmt::Display for Ipv4Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+/// Guest egress networking settings (original: `NetSettings`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetSettings {
+    pub enabled: bool,
+    pub pool: Ipv4Net,
+    pub uplink: String,
+    pub dns_upstream: Option<String>,
+    pub ip_tool: String,
+    pub nft_tool: String,
+    pub lease_s: u64,
+    pub dns_timeout_s: f64,
+    pub egress_mode: String,
+    pub consent_timeout_s: f64,
+    pub consent_rate_limit: u64,
+    pub consent_retention_days: u64,
+    pub consent_row_cap: u64,
+    pub queue_base: u64,
+    pub conntrack_tool: String,
+    pub interceptor_port: u16,
+    pub probe_port: u16,
+}
+
+impl Default for NetSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pool: Ipv4Net::parse("172.31.0.0/16").expect("valid default pool"),
+            uplink: "eth0".into(),
+            dns_upstream: None,
+            ip_tool: "ip".into(),
+            nft_tool: "nft".into(),
+            lease_s: 3600,
+            dns_timeout_s: 3.0,
+            egress_mode: "allow".into(),
+            consent_timeout_s: 120.0,
+            consent_rate_limit: 8,
+            consent_retention_days: 30,
+            consent_row_cap: 1000,
+            queue_base: 1024,
+            conntrack_tool: "conntrack".into(),
+            interceptor_port: 8643,
+            probe_port: 8644,
+        }
+    }
+}
+
+fn get_u64(env: &Env, name: &str, default: u64) -> Result<u64, String> {
+    match env.get(name) {
+        None => Ok(default),
+        Some(v) => v
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{name} must be an integer, got {v:?}")),
+    }
+}
+
+fn get_port(env: &Env, name: &str, default: u16) -> Result<u16, String> {
+    let n = get_u64(env, name, default as u64)?;
+    match u16::try_from(n) {
+        Ok(p) if p >= 1 => Ok(p),
+        _ => Err(format!("{name} must be a port, got {n}")),
+    }
+}
+
+impl NetSettings {
+    pub fn from_env(env: &Env) -> Result<Self, String> {
+        let d = Self::default();
+        let lease = get_u64(env, "MSKSD_EGRESS_LEASE_S", d.lease_s)?;
+        if lease == 0 {
+            return Err("MSKSD_EGRESS_LEASE_S must be positive, got 0".into());
+        }
+        let timeout = get_f64(env, "MSKSD_EGRESS_DNS_TIMEOUT_S", d.dns_timeout_s)?;
+        if timeout <= 0.0 {
+            return Err(format!(
+                "MSKSD_EGRESS_DNS_TIMEOUT_S must be positive, got {timeout}"
+            ));
+        }
+        let mode = get(env, "MSKSD_EGRESS_MODE", &d.egress_mode);
+        if !EGRESS_MODES.contains(&mode.as_str()) {
+            return Err(format!(
+                "MSKSD_EGRESS_MODE must be one of {EGRESS_MODES:?}, got {mode:?}"
+            ));
+        }
+        let consent_timeout = get_f64(
+            env,
+            "MSKSD_EGRESS_CONSENT_TIMEOUT_S",
+            d.consent_timeout_s,
+        )?;
+        if consent_timeout <= 0.0 {
+            return Err(format!(
+                "MSKSD_EGRESS_CONSENT_TIMEOUT_S must be positive, got {consent_timeout}"
+            ));
+        }
+        let pool_s = get(env, "MSKSD_EGRESS_SUBNET", &d.pool.to_string());
+        let pool = Ipv4Net::parse(&pool_s)
+            .ok_or_else(|| format!("MSKSD_EGRESS_SUBNET must be an IPv4 network, got {pool_s:?}"))?;
+        if pool.prefix > 30 {
+            return Err(format!(
+                "MSKSD_EGRESS_SUBNET must hold at least one /30, got {pool_s:?}"
+            ));
+        }
+        Ok(Self {
+            enabled: get(env, "MSKSD_EGRESS_ENABLED", "false").to_lowercase() == "true",
+            pool,
+            uplink: get(env, "MSKSD_EGRESS_UPLINK", &d.uplink),
+            dns_upstream: optional(env, "MSKSD_EGRESS_DNS_UPSTREAM"),
+            ip_tool: get(env, "MSKSD_IP_TOOL", &d.ip_tool),
+            nft_tool: get(env, "MSKSD_NFT_TOOL", &d.nft_tool),
+            lease_s: lease,
+            dns_timeout_s: timeout,
+            egress_mode: mode,
+            consent_timeout_s: consent_timeout,
+            consent_rate_limit: get_u64(
+                env,
+                "MSKSD_EGRESS_CONSENT_RATE_LIMIT",
+                d.consent_rate_limit,
+            )?,
+            consent_retention_days: get_u64(
+                env,
+                "MSKSD_EGRESS_CONSENT_RETENTION_DAYS",
+                d.consent_retention_days,
+            )?,
+            consent_row_cap: get_u64(env, "MSKSD_EGRESS_CONSENT_ROW_CAP", d.consent_row_cap)?,
+            queue_base: get_u64(env, "MSKSD_EGRESS_QUEUE_BASE", d.queue_base)?,
+            conntrack_tool: get(env, "MSKSD_CONNTRACK_TOOL", &d.conntrack_tool),
+            interceptor_port: get_port(env, "MSKSD_INTERCEPTOR_PORT", d.interceptor_port)?,
+            probe_port: get_port(env, "MSKSD_PROBE_PORT", d.probe_port)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_overrides() {
+        let n = NetSettings::from_env(&Env::new()).unwrap();
+        assert!(!n.enabled);
+        assert_eq!(n.pool.to_string(), "172.31.0.0/16");
+        let mut env = Env::new();
+        env.insert("MSKSD_EGRESS_ENABLED".into(), "true".into());
+        env.insert("MSKSD_EGRESS_SUBNET".into(), "10.9.0.0/24".into());
+        env.insert("MSKSD_EGRESS_MODE".into(), "static".into());
+        let n = NetSettings::from_env(&env).unwrap();
+        assert!(n.enabled);
+        assert_eq!(n.pool.num_addresses(), 256);
+        assert_eq!(n.egress_mode, "static");
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        for (k, v) in [
+            ("MSKSD_EGRESS_SUBNET", "10.0.0.1/24"),
+            ("MSKSD_EGRESS_SUBNET", "10.0.0.0/31"),
+            ("MSKSD_EGRESS_MODE", "bogus"),
+            ("MSKSD_EGRESS_LEASE_S", "0"),
+            ("MSKSD_PROBE_PORT", "70000"),
+        ] {
+            let mut env = Env::new();
+            env.insert(k.into(), v.into());
+            assert!(NetSettings::from_env(&env).is_err(), "{k}={v}");
+        }
+    }
+}

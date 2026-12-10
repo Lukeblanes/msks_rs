@@ -868,6 +868,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "msks-net"
+version = "0.1.0"
+dependencies = [
+ "msks-core",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "msks-store"
 version = "0.1.0"
 dependencies = [

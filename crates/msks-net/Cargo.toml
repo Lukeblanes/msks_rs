@@ -1,0 +1,19 @@
+[package]
+name = "msks-net"
+description = "Guest egress networking for msks-rs: addressing, taps, nftables, DHCP, DNS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+msks-core.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

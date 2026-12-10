@@ -24,6 +24,7 @@ msks-core = { path = "crates/msks-core" }
 msks-vmm = { path = "crates/msks-vmm" }
 msks-store = { path = "crates/msks-store" }
 msks-images = { path = "crates/msks-images" }
+msks-net = { path = "crates/msks-net" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
