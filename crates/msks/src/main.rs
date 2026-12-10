@@ -4,6 +4,8 @@
 mod client;
 mod egress;
 mod forward;
+#[cfg(feature = "gui")]
+mod gui;
 mod secret;
 mod ssh;
 mod tui;
@@ -115,6 +117,9 @@ enum Cmd {
     Root(VolCmd),
     /// Terminal UI: workspaces, secrets, images, egress.
     Tui,
+    /// Desktop window: workspaces, secrets, images, egress.
+    #[cfg(feature = "gui")]
+    Gui,
     /// Attach to the workspace's serial console (Ctrl-] then q to leave).
     Console {
         workspace: String,
@@ -508,6 +513,10 @@ async fn run(cli: Cli) -> Result<()> {
         | Cmd::Console { .. } => {
             unreachable!()
         }
+        #[cfg(feature = "gui")]
+        Cmd::Gui => {
+            unreachable!()
+        }
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,
         Cmd::Create {
             name,
@@ -743,10 +752,23 @@ async fn events(c: &Client, count: Option<usize>) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
-    if let Err(e) = run(cli).await {
+    // iced owns the main thread and brings its own tokio runtime, so the
+    // GUI runs before (not inside) ours.
+    #[cfg(feature = "gui")]
+    if let Cmd::Gui = cli.cmd {
+        if let Some(o) = cli.owner.clone() {
+            let _ = OWNER.set(o);
+        }
+        if let Err(e) = Client::from_env().and_then(gui::run) {
+            eprintln!("msks: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if let Err(e) = rt.block_on(run(cli)) {
         eprintln!("msks: {e:#}");
         std::process::exit(1);
     }
