@@ -9,7 +9,7 @@ Estado: **aprobado**. Implementación en curso en la rama `rust-rewrite`.
 - Distros: Debian/Ubuntu primero; Fedora y NixOS entran en el alcance (fase 9).
 - LLM: Anthropic y compatibles con OpenAI.
 - macOS fuera. GUI al final.
-- **Fase 7 (interceptor): parada obligatoria.** Antes de implementarla se presentan al usuario las opciones de alcance y su coste. El punto de parada del trabajo autónomo es el final de la fase 6.
+- **Fase 7 (interceptor y política de red): decidido por el usuario.** Alcance = funcionalidad (msks + lo que aporta sbx), sin aplazar y sin sidecar Python. Se sigue el orden de fases hasta el final; la GUI es la última.
 
 Decisiones de implementación (tomadas por el agente):
 
@@ -230,18 +230,33 @@ corta con el usuario.
 - MITM transparente con CA propia, sustitución en el cable, sonda `secretprobe`.
 - Comprobación: la VM nunca ve el valor; el servicio externo lo recibe; fail-closed con 502.
 
-**Opciones de alcance del interceptor (decide el usuario; sin implementar).**
+**Decisión (usuario): quiere un proxy cuyo resultado se parezca a las funciones de sbx (Docker Sandboxes) y de msks.** Descartadas la D (aplazar) y la C (sidecar Python). `mitmproxy_rs` no sirve (solo trae WireGuard y redirección local; `publish = false`).
 
-Qué usa el original de mitmproxy (`interceptor/engine.py`, 1,9k líneas Python en total): un `Master` embebido con un addon; modo *transparent* con un listener por tap (el workspace se deduce de la dirección de escucha); hooks `tls_clienthello`, `tls_start_client`, `server_connect`, `request`, `response`; contexto TLS del cliente con la lista de cifrados por defecto de mitmproxy; CA propia; HTTP/1 y HTTP/2, con cuidado en la longitud de respuestas sin marco; sustitución de sentinelas en cabeceras y query; destino fijado al nombre verificado por SNI; fail-closed con 502.
+**Elección: proxy propio (opción B): hyper + rustls + rcgen + tokio.** Motivo: el modo transparente (destino por `SO_ORIGINAL_DST`/nft, SNI leído del ClientHello, listener por tap) obliga a rehacer el bucle de aceptación aunque se usara `hudsucker`, que además solo hace proxy explícito por `CONNECT`. Con piezas propias se controla el TCP no HTTP, el DNS y la política en un solo motor. Riesgos conocidos: HTTP/2, longitud de respuestas sin marco, upgrades (websocket) y el coste (~3-5 semanas).
 
-Candidatos (comprobado: README/Cargo.toml de mitmproxy_rs y `cargo info`; el resto es lectura de la API, no probado):
-- **`mitmproxy_rs` (propuesta del usuario): no sirve como proxy.** Son las piezas Rust del mitmproxy Python: modo WireGuard, redirección local macOS/Windows/Linux (eBPF), content views y resaltado, más los bindings PyO3. No contiene el proxy HTTP/TLS, que sigue en Python. Todo el workspace es `publish = false` (licencia MIT, 0.13.0-dev); el crate `mitmproxy` de crates.io es un placeholder reservado (0.0.1). Habría que depender por git y no aporta lo que falta. Solo tendría sentido el modo WireGuard, que no es el diseño del original (tap + nft).
-- **A. `hudsucker` 0.25 (MIT/Apache).** Proxy MITM sobre hyper + rustls + rcgen, con hooks `handle_request`/`handle_response`/`handle_websocket`, `should_intercept_tls(client_hello)` y CA generada con rcgen. Es un proxy explícito, guiado por `CONNECT`; no tiene modo transparente. Haría falta nuestro propio bucle de aceptación (destino original por `SO_ORIGINAL_DST`/nft, lectura del SNI, listener por tap) alimentando su pipeline, o parchearlo. Coste estimado: medio (~2-3 semanas), con riesgo en HTTP/2 y en reemplazar el TLS por destino.
-- **B. hyper + rustls + rcgen propios.** Listener transparente por tap, `LazyConfigAcceptor` para ver el ClientHello (SNI/ALPN), hoja firmada al vuelo con la CA, cliente `hyper-rustls` hacia el upstream con el SNI verificado, hooks propios. Control total y mismas piezas que ya usa el daemon. Coste: más alto (~3-5 semanas) y mantener el código HTTP/2, la longitud de las respuestas y los upgrades.
-- **C. Sidecar mitmproxy Python.** Mantener el addon actual en un proceso aparte y hablar con él por socket. Casi sin coste y 100 % compatible, pero el demonio deja de ser solo Rust (rompe el objetivo de la reescritura).
-- **D. Aplazar.** Fases 8-9 sin interceptor; secretos con `age` sin sustitución en el cable.
+**Tabla de funciones** (sbx según su documentación: docs.docker.com/ai/sandboxes/security, .../configuration/credentials y .../ai/governance/local/network-rules; leída. «Sintaxis de reglas» enlazada en esas páginas no la pude abrir: lo de `*`/`**` sale de los ejemplos y de lo que dijo el usuario, a confirmar). ★ = sbx lo tiene y msks no: se añade como extensión; msks conserva su API y su config tal cual.
 
-Recomendación: B si se quiere control y compatibilidad total del comportamiento; A si se prioriza ahorrar tiempo y se acepta adaptar el modo transparente. Ninguna se implementa sin decisión del usuario.
+| Función | msks (original) | sbx | Qué haremos |
+|---|---|---|---|
+| Postura por defecto | Modo por workspace: `allow`, `static`, `interactive` | Denegar por defecto (presets Open/Balanced/Locked Down) | Mantener los modos de msks; ★ preset «locked-down» como modo nuevo de ajustes (deny + aprobación) |
+| Reglas por dominio | Lista permitida por workspace (nombre exacto o sufijo con punto) | allow/deny por host; comodines `*` y `**`; puerto en la regla | Conservar la lista de msks; ★ añadir comodines `*` (una etiqueta) y `**` (cualquiera), reglas deny con precedencia sobre allow, y puerto |
+| Reglas por IP/CIDR | Especificaciones de dirección contra el destino original | IP y CIDR | Conservar |
+| Alcance de reglas | Por workspace | Globales o por sandbox | ★ reglas globales además de las del workspace |
+| Reglas HTTP (método, ruta, query) | No | `--method`, `--path`, `--query` | ★ Evaluar en el proxy (solo donde se descifra); deny de ruta sobre allow de host |
+| Consentimiento ante lo no cubierto | `interactive`: retiene el flujo hasta el veredicto (decider) | Bloquea y pide aprobación al usuario | Conservar (fase 6) |
+| Inyección de credenciales | Placeholders `age`: sustituye sentinela por secreto en cabeceras y query, solo hacia el allowlist del placeholder; sin cuerpos | Sentinela en la VM; el proxy pone el valor real solo hacia dominios permitidos | Conservar; ★ opción de inyectar la cabecera de autenticación por servicio (el guest ve solo el marcador) |
+| Descifrado selectivo | Solo destinos cubiertos por un placeholder; el resto se retransmite sin descifrar (splice) | Proxy HTTP/HTTPS con CA propia | Conservar el splice; CA propia ya existe |
+| Fronting de dominio | Host pinado al SNI | — | Conservar |
+| TCP no HTTP | Consentimiento por NFQUEUE (nombre aprendido por DNS) | Reenvío transparente sujeto a política (p. ej. SSH con puerto) | Conservar NFQUEUE; ★ reglas con puerto aplicadas a TCP no HTTP también en el proxy |
+| DNS | Reenviador propio por tap; NXDOMAIN fuera del allowlist en `static` | Resolutor interno que aplica la política | Conservar; ★ aplicar comodines y deny también al DNS |
+| UDP | Se cortan 443/UDP (QUIC) solo con el workspace armado; el resto sigue la política general | Bloqueado salvo opción experimental con regla | ★ UDP bloqueado por defecto con regla explícita para permitirlo (fase 6/7) |
+| ICMP | Sin regla propia documentada | Bloqueado siempre | ★ Bloquear ICMP saliente por defecto |
+| Localhost del host | El guest no ve puertos del host (input solo DHCP/DNS); `host.msks` | Bloqueado salvo regla (`localhost:<puerto>`) | Conservar y ★ regla explícita por puerto para abrirlo |
+| Aislamiento entre VM | nftables por VM | Sin comunicación directa entre sandboxes | Conservar |
+| Log y auditoría | Eventos (`secret.sighting`, egress) | `policy log` con regla y motivo | Conservar eventos; ★ registro de la regla que decidió cada conexión |
+| Proxy ascendente | NAT directo | Respeta el proxy del sistema | ★ Fase 9, opcional (HTTP/SOCKS) |
+
+Orden de trabajo de la fase 7: (1) motor de política común (reglas, comodines, precedencia) usado por DNS, NFQUEUE y proxy; (2) proxy transparente con splice y descifrado selectivo; (3) sustitución de sentinelas; (4) extensiones de sbx (reglas HTTP, globales, puertos, UDP/ICMP, localhost). Lo que dependa de root, KVM o red real se prueba con tests de unidad y red simulada, y se declara el resto como sin probar.
 
 ### Fase 8: proxy LLM
 - Router OpenAI-compatible y Anthropic, tokens por workspace.
@@ -296,7 +311,7 @@ Recomendación: B si se quiere control y compatibilidad total del comportamiento
 1. **Compatibilidad:** ¿contrato externo idéntico (API, BD, imágenes) como propone la sección 5, o prefieres libertad de diseño y romper compatibilidad?
 2. **Convivencia:** ¿el demonio Rust debe poder reemplazar al Python sobre los mismos datos (BD y discos de workspace), o basta con instalaciones nuevas?
 3. **Hardware de prueba:** ¿tienes un equipo Linux con `/dev/kvm` donde probar las fases 1 y siguientes? ¿Esta microvm admite KVM anidado?
-4. **Interceptor:** ¿se mantiene el alcance completo (sustitución de secretos en HTTPS) o se aplaza hasta tener lo demás?
+4. **Interceptor:** resuelta: alcance completo, proxy propio (ver fase 7).
 5. **LLM:** ¿bastan OpenAI-compatible y Anthropic?
 6. **Distros:** ¿solo Debian primero (Fedora y NixOS después)?
 7. **GUI:** ¿Qt (más fiel al original) o un toolkit Rust nativo como `iced`/`slint`?
