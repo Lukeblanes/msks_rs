@@ -1,13 +1,35 @@
 //! `msks gui` (feature `gui`): a desktop window over the daemon API, built
-//! with iced. Same tabs and rows as the TUI (`crate::tui`).
+//! with iced. Same tabs and rows as the TUI (`crate::tui`), plus the egress
+//! decider: while a workspace is selected the window registers as its
+//! decider and shows held requests above the tabs.
 
 use crate::client::Client;
 use crate::tui::{TABS, rows_from_json};
+use futures_util::StreamExt;
 use hyper::Method;
-use iced::widget::{Column, button, column, row, scrollable, text};
+use iced::futures::SinkExt;
+use iced::widget::{Column, button, row, scrollable, text};
 use iced::{Element, Subscription, Task};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+/// A held egress request waiting for this window's verdict.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Held {
+    id: String,
+    host: String,
+    port: u64,
+}
+
+/// The verdict buttons: label, decision, duration.
+const VERDICTS: [(&str, &str, &str); 4] = [
+    ("Allow once", "allow", "once"),
+    ("Allow 15m", "allow", "15m"),
+    ("Allow forever", "allow", "forever"),
+    ("Deny", "deny", "once"),
+];
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -17,6 +39,10 @@ pub enum Msg {
     Select(usize),
     Act(&'static str),
     Done(Result<String, String>),
+    Held(Held),
+    Resolved(String),
+    Decide(String, &'static str, &'static str),
+    DeciderErr(String),
 }
 
 pub struct Gui {
@@ -27,7 +53,69 @@ pub struct Gui {
     /// The workspace picked on the first tab, by id: Start/Stop act on it
     /// and the egress tab shows its rules.
     ws: Option<String>,
+    held: Vec<Held>,
     status: String,
+    /// `status` holds a load error, which the next good load clears. An
+    /// action's result (ok or error) stays until the next action.
+    status_err: bool,
+}
+
+/// An `/events` frame as a decider message, if it is one.
+fn decider_msg(frame: &Value) -> Option<Msg> {
+    let d = &frame["data"];
+    match frame["event"].as_str()? {
+        "egress.request" => {
+            let r = &d["request"];
+            Some(Msg::Held(Held {
+                id: r["id"].as_str()?.to_string(),
+                host: r["dest_host"].as_str().unwrap_or("?").to_string(),
+                port: r["dest_port"].as_u64().unwrap_or(0),
+            }))
+        }
+        "egress.resolved" => Some(Msg::Resolved(d["request_id"].as_str()?.to_string())),
+        "egress.decider_rejected" => Some(Msg::DeciderErr(format!(
+            "not accepted as decider: {}",
+            d["reason"].as_str().unwrap_or("?")
+        ))),
+        _ => None,
+    }
+}
+
+/// Be `ws`'s decider for as long as the subscription lives; reconnect on
+/// loss (the daemon replays live holds on registration).
+fn decider(c: Arc<Client>, ws: String) -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(32, move |mut out| async move {
+        loop {
+            match c.websocket("/api/v1/events").await {
+                Ok(mut sock) => {
+                    let hello = json!({"type": "egress.decider", "workspace": ws});
+                    let _ = futures_util::SinkExt::send(
+                        &mut sock,
+                        Message::Text(hello.to_string().into()),
+                    )
+                    .await;
+                    while let Some(Ok(m)) = sock.next().await {
+                        let Message::Text(t) = m else { continue };
+                        let Some(msg) =
+                            serde_json::from_str(&t).ok().as_ref().and_then(decider_msg)
+                        else {
+                            continue;
+                        };
+                        if out.send(msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = out
+                        .send(Msg::DeciderErr("decider connection lost".into()))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = out.send(Msg::DeciderErr(format!("decider: {e}"))).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    })
 }
 
 fn path_for(tab: usize, ws_id: Option<&str>) -> Option<String> {
@@ -64,7 +152,9 @@ impl Gui {
             rows: vec![],
             sel: None,
             ws: None,
+            held: vec![],
             status: String::new(),
+            status_err: false,
         };
         let t = g.refresh();
         (g, t)
@@ -88,6 +178,7 @@ impl Gui {
                 } else {
                     String::new()
                 };
+                self.status_err = false;
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -95,9 +186,15 @@ impl Gui {
                 match r {
                     Ok(rows) => {
                         self.rows = rows;
-                        self.status.clear();
+                        if self.status_err {
+                            self.status.clear();
+                            self.status_err = false;
+                        }
                     }
-                    Err(e) => self.status = e,
+                    Err(e) => {
+                        self.status = e;
+                        self.status_err = true;
+                    }
                 }
                 Task::none()
             }
@@ -105,7 +202,12 @@ impl Gui {
             Msg::Select(i) => {
                 self.sel = Some(i);
                 if self.tab == 0 {
-                    self.ws = self.rows.get(i).map(|r| r[2].clone());
+                    let ws = self.rows.get(i).map(|r| r[2].clone());
+                    if ws != self.ws {
+                        // The decider subscription follows the selection.
+                        self.held.clear();
+                    }
+                    self.ws = ws;
                 }
                 Task::none()
             }
@@ -127,8 +229,43 @@ impl Gui {
                 )
             }
             Msg::Done(r) => {
+                self.status_err = false;
                 self.status = r.unwrap_or_else(|e| e);
                 self.refresh()
+            }
+            Msg::Held(h) => {
+                if !self.held.iter().any(|x| x.id == h.id) {
+                    self.held.push(h);
+                }
+                Task::none()
+            }
+            Msg::Resolved(id) => {
+                self.held.retain(|h| h.id != id);
+                Task::none()
+            }
+            Msg::DeciderErr(e) => {
+                self.status = e;
+                self.status_err = true;
+                Task::none()
+            }
+            Msg::Decide(rid, decision, duration) => {
+                let Some(ws) = self.ws.clone() else {
+                    return Task::none();
+                };
+                self.held.retain(|h| h.id != rid);
+                let c = self.c.clone();
+                Task::perform(
+                    async move {
+                        let p = format!("/api/v1/workspaces/{ws}/egress/requests/{rid}");
+                        let body = json!({"decision": decision, "duration": duration});
+                        match c.request(Method::POST, &p, Some(body)).await {
+                            Ok((st, _)) if st < 400 => Ok(format!("{decision} {duration}")),
+                            Ok((st, v)) => Err(format!("{decision}: {st} {}", v["detail"])),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    },
+                    Msg::Done,
+                )
             }
         }
     }
@@ -145,8 +282,22 @@ impl Gui {
                 };
                 r.push(button(text(label)).on_press(Msg::Tab(i)))
             });
+        let mut held = Column::new().spacing(4);
+        for h in &self.held {
+            let r = VERDICTS.iter().fold(
+                row![text(format!("{}:{} wants out", h.host, h.port))].spacing(6),
+                |r, (label, d, u)| r.push(button(*label).on_press(Msg::Decide(h.id.clone(), d, u))),
+            );
+            held = held.push(r);
+        }
         let mut list = Column::new().spacing(2);
-        for (i, r) in self.rows.iter().enumerate() {
+        if self.tab == 3 {
+            // Rules as read-only JSON lines.
+            for r in &self.rows {
+                list = list.push(text(r.join("")).font(iced::Font::MONOSPACE));
+            }
+        }
+        for (i, r) in self.rows.iter().enumerate().filter(|_| self.tab != 3) {
             let line = r.join("   ");
             let line = if self.sel == Some(i) {
                 format!("> {line}")
@@ -161,19 +312,26 @@ impl Gui {
                 .push(button("Start").on_press(Msg::Act("start")))
                 .push(button("Stop").on_press(Msg::Act("stop")));
         }
-        column![
-            tabs,
-            scrollable(list).height(iced::Length::Fill),
-            actions,
-            text(&self.status)
-        ]
-        .spacing(8)
-        .padding(10)
-        .into()
+        Column::new()
+            .push_maybe((!self.held.is_empty()).then_some(held))
+            .push(tabs)
+            .push(scrollable(list).height(iced::Length::Fill))
+            .push(actions)
+            .push(text(&self.status))
+            .spacing(8)
+            .padding(10)
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Msg> {
-        iced::time::every(Duration::from_secs(3)).map(|_| Msg::Tick)
+        let tick = iced::time::every(Duration::from_secs(3)).map(|_| Msg::Tick);
+        match &self.ws {
+            Some(ws) => Subscription::batch([
+                tick,
+                Subscription::run_with_id(ws.clone(), decider(self.c.clone(), ws.clone())),
+            ]),
+            None => tick,
+        }
     }
 }
 
@@ -230,5 +388,66 @@ mod tests {
         let _ = g.update(Msg::Loaded(1, Ok(vec![vec!["*/k".into(), "no".into()]])));
         let _ = g.update(Msg::Select(0));
         assert_eq!(g.ws.as_deref(), Some("w1"));
+    }
+
+    #[test]
+    fn event_frames_become_decider_messages() {
+        let req = json!({"event": "egress.request", "data": {"workspace_id": "w",
+            "request": {"id": "r1", "dest_host": "api.github.com", "dest_port": 443}}});
+        let Some(Msg::Held(h)) = decider_msg(&req) else {
+            panic!("held")
+        };
+        assert_eq!(
+            (h.id.as_str(), h.host.as_str(), h.port),
+            ("r1", "api.github.com", 443)
+        );
+        let res = json!({"event": "egress.resolved", "data": {"request_id": "r1", "decision": "expired"}});
+        assert!(matches!(decider_msg(&res), Some(Msg::Resolved(id)) if id == "r1"));
+        let rej =
+            json!({"event": "egress.decider_rejected", "data": {"reason": "unknown workspace"}});
+        assert!(
+            matches!(decider_msg(&rej), Some(Msg::DeciderErr(e)) if e.contains("unknown workspace"))
+        );
+        assert!(decider_msg(&json!({"event": "workspace.started", "data": {}})).is_none());
+    }
+
+    #[test]
+    fn held_requests_dedupe_and_clear() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let h = |id: &str| Held {
+            id: id.into(),
+            host: "h".into(),
+            port: 443,
+        };
+        let _ = g.update(Msg::Loaded(
+            0,
+            Ok(vec![vec!["a".into(), "x".into(), "w1".into()]]),
+        ));
+        let _ = g.update(Msg::Select(0));
+        // Replay after a reconnect repeats live holds.
+        let _ = g.update(Msg::Held(h("r1")));
+        let _ = g.update(Msg::Held(h("r1")));
+        let _ = g.update(Msg::Held(h("r2")));
+        assert_eq!(g.held.len(), 2);
+        let _ = g.update(Msg::Resolved("r1".into()));
+        assert_eq!(g.held, vec![h("r2")]);
+        let _ = g.update(Msg::Decide("r2".into(), "deny", "once"));
+        assert!(g.held.is_empty());
+    }
+
+    #[test]
+    fn action_status_survives_a_refresh_and_load_errors_clear() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let _ = g.update(Msg::Done(Ok("start ok".into())));
+        let _ = g.update(Msg::Loaded(0, Ok(vec![])));
+        assert_eq!(g.status, "start ok");
+        let _ = g.update(Msg::Loaded(0, Err("503: down".into())));
+        assert_eq!(g.status, "503: down");
+        let _ = g.update(Msg::Loaded(0, Ok(vec![])));
+        assert!(g.status.is_empty());
+        // A refused action is not a load error: it stays.
+        let _ = g.update(Msg::Done(Err("start: 503 already running".into())));
+        let _ = g.update(Msg::Loaded(0, Ok(vec![])));
+        assert_eq!(g.status, "start: 503 already running");
     }
 }
