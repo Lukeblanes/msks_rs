@@ -11,6 +11,8 @@ serde.workspace = true
 thiserror.workspace = true
 serde_yaml_ng = "0.10"
 serde_json.workspace = true
+sha2 = "0.10"
+hex = "0.4"
 
 [lints]
 workspace = true

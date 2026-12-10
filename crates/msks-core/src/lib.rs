@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod error;
+pub mod mounts;
 pub mod settings;
 pub mod spec;
 
