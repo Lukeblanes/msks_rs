@@ -55,7 +55,7 @@ impl Viewer {
             Viewer::Scope(_) => false,
         }
     }
-    fn uid(self) -> u32 {
+    pub(crate) fn uid(self) -> u32 {
         match self {
             Viewer::Daemon => daemon_uid(),
             Viewer::Uid(u) | Viewer::Scope(u) => u,
@@ -135,6 +135,44 @@ CREATE INDEX IF NOT EXISTS ix_egress_consent_workspace_id ON egress_consent (wor
 CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_pending ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'pending';
 CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_static_denied ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'denied' AND decided_by IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_static_allowed ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'allowed' AND decided_by IS NULL;
+CREATE TABLE IF NOT EXISTS placeholders (
+    id INTEGER NOT NULL PRIMARY KEY,
+    workspaces TEXT NOT NULL,
+    name VARCHAR NOT NULL,
+    sentinel VARCHAR NOT NULL,
+    dests TEXT NOT NULL,
+    backend_ref VARCHAR NOT NULL,
+    created_at DATETIME NOT NULL,
+    expires_at DATETIME,
+    owner_uid INTEGER NOT NULL,
+    CONSTRAINT uq_placeholders_owner_name UNIQUE (owner_uid, name, workspaces)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_placeholders_sentinel ON placeholders (sentinel);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_placeholders_backend_ref ON placeholders (backend_ref);
+CREATE TABLE IF NOT EXISTS secret_audit (
+    id INTEGER NOT NULL PRIMARY KEY,
+    kind VARCHAR NOT NULL,
+    workspaces TEXT NOT NULL,
+    name VARCHAR NOT NULL,
+    dests TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    owner_uid INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS secret_blobs (
+    id INTEGER NOT NULL PRIMARY KEY,
+    placeholder_id INTEGER NOT NULL,
+    recipient VARCHAR NOT NULL,
+    key_hash VARCHAR NOT NULL,
+    ciphertext BLOB NOT NULL,
+    created_at DATETIME NOT NULL,
+    CONSTRAINT uq_secret_blobs_placeholder UNIQUE (placeholder_id, recipient)
+);
+CREATE INDEX IF NOT EXISTS ix_secret_blobs_placeholder_id ON secret_blobs (placeholder_id);
+CREATE TABLE IF NOT EXISTS alembic_version (
+    version_num VARCHAR(32) NOT NULL PRIMARY KEY
+);
+INSERT OR IGNORE INTO alembic_version (version_num)
+    SELECT '0025' WHERE NOT EXISTS (SELECT 1 FROM alembic_version);
 ";
 
 /// A proxy row to insert or rewrite.
