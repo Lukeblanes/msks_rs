@@ -117,6 +117,24 @@ CREATE TABLE IF NOT EXISTS workspace_proxies (
     created_at DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_workspace_proxies_workspace_id ON workspace_proxies (workspace_id);
+CREATE TABLE IF NOT EXISTS egress_consent (
+    id VARCHAR NOT NULL PRIMARY KEY,
+    workspace_id VARCHAR NOT NULL,
+    dest_host VARCHAR NOT NULL,
+    dest_port INTEGER NOT NULL,
+    decision VARCHAR NOT NULL,
+    duration VARCHAR,
+    requested_at FLOAT NOT NULL,
+    decided_at FLOAT,
+    decided_by VARCHAR,
+    revoked_at FLOAT,
+    revoked_by VARCHAR,
+    hmac VARCHAR
+);
+CREATE INDEX IF NOT EXISTS ix_egress_consent_workspace_id ON egress_consent (workspace_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_pending ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_static_denied ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'denied' AND decided_by IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_egress_consent_static_allowed ON egress_consent (workspace_id, dest_host, dest_port) WHERE decision = 'allowed' AND decided_by IS NULL;
 ";
 
 /// A proxy row to insert or rewrite.
@@ -190,6 +208,7 @@ pub fn new_workspace_id() -> String {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    pub(crate) audit_key: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 /// Fields of a new workspace row (original: `workspace_fields`).
@@ -341,10 +360,11 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            audit_key: Arc::new(Mutex::new(None)),
         })
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -615,6 +635,7 @@ impl Store {
             "DELETE FROM workspace_proxies WHERE workspace_id = ?1",
             [id],
         )?;
+        db.execute("DELETE FROM egress_consent WHERE workspace_id = ?1", [id])?;
         Ok(db.execute("DELETE FROM workspaces WHERE id = ?1", [id])? > 0)
     }
 
