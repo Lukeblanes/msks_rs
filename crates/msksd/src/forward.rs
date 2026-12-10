@@ -107,6 +107,34 @@ pub async fn forward_ws(
     })
 }
 
+/// `GET /api/v1/workspaces/{id}/console`: the guest's serial console as a
+/// byte stream (original: `server/api/console.py`). Closing the websocket
+/// ends one session; the workspace keeps running. Close codes: 4401, 4404,
+/// 4501 (console unreachable). The 4502 stall watchdog is deferred.
+pub async fn console_ws(
+    State(st): State<Arc<AppState>>,
+    caller: Result<Caller, ApiError>,
+    Path(reference): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |mut socket| async move {
+        let Ok(caller) = caller else {
+            return close_with(socket, 4401, "unauthorized").await;
+        };
+        let Ok(w) = workspace_or_404(&st, reference, caller.viewer()).await else {
+            return close_with(socket, 4404, "no such workspace").await;
+        };
+        let stream = match st.driver.console(&w.id).await {
+            Ok(s) => s,
+            Err(e) => return close_with(socket, 4501, &e.to_string()).await,
+        };
+        let ended = pump(&mut socket, stream, &CancellationToken::new()).await;
+        if ended == Ended::Stream {
+            close_with(socket, 1000, "").await;
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -33,6 +33,10 @@ enum Cmd {
         #[arg(long)]
         listen: Option<String>,
     },
+    /// Attach to the workspace's serial console (Ctrl-] then q to leave).
+    Console {
+        workspace: String,
+    },
     /// Stream the daemon's event frames, one JSON line each.
     Events {
         /// Stop after this many frames.
@@ -277,6 +281,9 @@ async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
+    if let Cmd::Console { workspace } = &cli.cmd {
+        return forward::console(c, ws(workspace, "/console")).await;
+    }
     if let Cmd::Forward {
         workspace,
         port,
@@ -287,7 +294,7 @@ async fn run(cli: Cli) -> Result<()> {
         return forward::run(c, path, listen.clone()).await;
     }
     let out = match cli.cmd {
-        Cmd::Events { .. } | Cmd::Forward { .. } => unreachable!(),
+        Cmd::Events { .. } | Cmd::Forward { .. } | Cmd::Console { .. } => unreachable!(),
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,
         Cmd::Create {
             name,

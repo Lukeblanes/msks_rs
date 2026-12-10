@@ -145,6 +145,28 @@ fn unix_socket_lifecycle() {
     assert!(out.contains("running"), "{out}");
     let (_, out, _) = run(&["ls"]);
     assert!(out.contains("w1") && out.contains("running"), "{out}");
+    {
+        use std::io::Write;
+        let mut con = Command::new(env!("CARGO_BIN_EXE_msks"))
+            .args(["console", "w1"])
+            .env("MSKSC_URL", &url)
+            .env_remove("MSKSC_TOKEN")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut i = con.stdin.take().unwrap();
+        i.write_all(b"ping-console\n").unwrap();
+        i.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        i.write_all(b"\x1dq").unwrap();
+        let o = con.wait_with_output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("ping-console"),
+            "console echo: {:?}",
+            o.stdout
+        );
+    }
     let (ok, _, err) = run(&["forward", "nope", "22"]);
     assert!(!ok && err.contains("4404"), "{err}");
     let (ok, _, err) = run(&["forward", "w1", "22"]);

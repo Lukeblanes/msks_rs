@@ -96,6 +96,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/events", get(crate::events::events_ws))
         .route(
+            "/api/v1/workspaces/{id}/console",
+            get(crate::forward::console_ws),
+        )
+        .route(
             "/api/v1/workspaces/{id}/forward/{port}",
             get(crate::forward::forward_ws),
         )
