@@ -3,6 +3,7 @@
 
 mod client;
 mod forward;
+mod ssh;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -78,6 +79,18 @@ enum Cmd {
         /// Local `[ADDR:]PORT` to listen on instead of using stdio.
         #[arg(long)]
         listen: Option<String>,
+    },
+    /// Ssh into a workspace over the forward (arguments go to ssh verbatim).
+    Ssh {
+        workspace: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Rsync to/from a workspace; a remote path's host names the workspace
+    /// (`alpha:/dst`, `root@alpha:/x`). Arguments go to rsync verbatim.
+    Rsync {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Attach to the workspace's serial console (Ctrl-] then q to leave).
     Console {
@@ -362,6 +375,22 @@ async fn run(cli: Cli) -> Result<()> {
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
+    if let Cmd::Ssh { workspace, args } = &cli.cmd {
+        let row = call(&c, Method::GET, &ws(workspace, "/ssh-key"), None).await?;
+        let id = ssh::Identity::from_row(&row)?;
+        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+        let argv = ssh::ssh_argv(&id, &exe, OWNER.get().map(|s| s.as_str()), args)?;
+        std::process::exit(ssh::exec(&argv)?);
+    }
+    if let Cmd::Rsync { args } = &cli.cmd {
+        let hosts = ssh::remote_hosts(args);
+        let host = ssh::single_workspace(&hosts)?;
+        let row = call(&c, Method::GET, &ws(host, "/ssh-key"), None).await?;
+        let id = ssh::Identity::from_row(&row)?;
+        let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+        let argv = ssh::rsync_argv(&id, &exe, OWNER.get().map(|s| s.as_str()), args)?;
+        std::process::exit(ssh::exec(&argv)?);
+    }
     if let Cmd::Console { workspace } = &cli.cmd {
         return forward::console(c, ws(workspace, "/console")).await;
     }
@@ -375,7 +404,12 @@ async fn run(cli: Cli) -> Result<()> {
         return forward::run(c, path, listen.clone()).await;
     }
     let out = match cli.cmd {
-        Cmd::Events { .. } | Cmd::Proxy(_) | Cmd::Forward { .. } | Cmd::Console { .. } => {
+        Cmd::Events { .. }
+        | Cmd::Proxy(_)
+        | Cmd::Forward { .. }
+        | Cmd::Ssh { .. }
+        | Cmd::Rsync { .. }
+        | Cmd::Console { .. } => {
             unreachable!()
         }
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,

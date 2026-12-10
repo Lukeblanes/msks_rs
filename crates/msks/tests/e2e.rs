@@ -427,6 +427,59 @@ fn images_rename_and_errors() {
     assert!(bytes.windows(6).any(|w| w == b"CIDATA") || bytes.windows(6).any(|w| w == b"cidata"));
     assert!(bytes.windows(8).any(|w| w == b"user-dat"));
 
+    // ssh / rsync: fake binaries echo their argv; the real transport is the
+    // ProxyCommand `msks forward`, covered by the forward tests.
+    let (ok, _, err) = run(&["ssh", "renamed"]);
+    assert!(!ok && err.contains("no ssh identity"), "{err}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bindir = dir.join("fakebin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        for n in ["ssh", "rsync"] {
+            let f = bindir.join(n);
+            std::fs::write(&f, format!("#!/bin/sh\necho {n}-argv: \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            bindir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let go = |args: &[&str]| {
+            let o = Command::new(env!("CARGO_BIN_EXE_msks"))
+                .args(args)
+                .env("MSKSC_URL", &url)
+                .env("PATH", &path)
+                .env("XDG_CACHE_HOME", dir.join("cache"))
+                .env_remove("MSKSC_TOKEN")
+                .output()
+                .unwrap();
+            (
+                o.status.success(),
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
+        };
+        let (ok, out, err) = go(&["ssh", "seeded", "-A", "uname", "-a"]);
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("-l alice") && out.contains("forward") && out.contains(" 22"),
+            "{out}"
+        );
+        assert!(
+            out.contains("-A msks-") && out.trim_end().ends_with("uname -a"),
+            "{out}"
+        );
+        let (ok, out, err) = go(&["rsync", "-a", "src/", "seeded:/dst"]);
+        assert!(ok, "{err}");
+        assert!(
+            out.contains("alice@msks-") && out.contains(":/dst"),
+            "{out}"
+        );
+        let (ok, _, err) = go(&["rsync", "-a", "src/", "dst/"]);
+        assert!(!ok && err.contains("no remote path"), "{err}");
+    }
+
     // Clone: a copy under a new name, the allowlist stays unless asked.
     let (ok, out, err) = run(&["clone", "renamed", "cl1"]);
     assert!(ok, "{err}");

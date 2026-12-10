@@ -120,6 +120,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/v1/workspaces",
             post(create_workspace).get(list_workspaces),
         )
+        .route("/api/v1/workspaces/{id}/ssh-key", get(workspace_ssh_key))
         .route(
             "/api/v1/workspaces/{id}",
             get(get_workspace)
@@ -611,6 +612,26 @@ async fn get_workspace(
         &st,
         &workspace_or_404(&st, id, scope.0).await?,
     )))
+}
+
+/// The workspace's ssh identity row: public half only (original: `workspace_ssh_key`).
+async fn workspace_ssh_key(
+    State(st): Shared,
+    scope: Scoped,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let w = workspace_or_404(&st, id, scope.0).await?;
+    let Some(key) = w.ssh_pubkey.clone() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!("workspace {} has no ssh identity", w.id),
+        ));
+    };
+    Ok(Json(json!({
+        "id": w.id, "name": w.name, "public_key": key,
+        "created_at": w.created_at, "user": w.login_user,
+        "disk_epoch": 0, "seed_epoch": w.seed_epoch,
+    })))
 }
 
 async fn mutate_workspace(
