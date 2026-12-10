@@ -92,6 +92,7 @@ pub struct Interceptor {
     armed: tokio::sync::Mutex<HashMap<String, ArmedListener>>,
     kick: tokio::sync::Notify,
     upstream: RwLock<Arc<rustls::ClientConfig>>,
+    http_deny: Vec<HttpRule>,
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -226,6 +227,76 @@ pub fn dest_covers(dests: &[String], host: &str) -> bool {
     })
 }
 
+/// `*` matches within one `sep`-delimited piece, `**` anything.
+fn glob(pat: &str, text: &str, sep: char) -> bool {
+    fn go(p: &[u8], t: &[u8], sep: u8) -> bool {
+        match p.first() {
+            None => t.is_empty(),
+            Some(b'*') if p.get(1) == Some(&b'*') => {
+                (0..=t.len()).any(|i| go(&p[2..], &t[i..], sep))
+            }
+            Some(b'*') => {
+                let mut i = 0;
+                loop {
+                    if go(&p[1..], &t[i..], sep) {
+                        return true;
+                    }
+                    if i >= t.len() || t[i] == sep {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            Some(c) => t.first() == Some(c) && go(&p[1..], &t[1..], sep),
+        }
+    }
+    go(pat.as_bytes(), text.as_bytes(), sep as u8)
+}
+
+/// One sbx-style HTTP deny rule: `[METHOD ]host[/path][?query]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpRule {
+    raw: String,
+    method: Option<String>,
+    host: String,
+    path: Option<String>,
+    query: Option<String>,
+}
+
+impl HttpRule {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        let (method, rest) = match raw.split_once(' ') {
+            Some((m, r)) if m.chars().all(|c| c.is_ascii_uppercase()) => {
+                (Some(m.to_string()), r.trim())
+            }
+            _ => (None, raw),
+        };
+        let (rest, query) = match rest.split_once('?') {
+            Some((a, q)) => (a, Some(q.to_string())),
+            None => (rest, None),
+        };
+        let (host, path) = match rest.split_once('/') {
+            Some((h, p)) => (h, Some(format!("/{p}"))),
+            None => (rest, None),
+        };
+        (!host.is_empty()).then(|| Self {
+            raw: raw.to_string(),
+            method,
+            host: host.to_ascii_lowercase(),
+            path,
+            query,
+        })
+    }
+
+    pub fn matches(&self, method: &str, host: &str, path: &str, query: &str) -> bool {
+        self.method.as_deref().is_none_or(|m| m == method)
+            && glob(&self.host, &host.to_ascii_lowercase(), '.')
+            && self.path.as_deref().is_none_or(|p| glob(p, path, '/'))
+            && self.query.as_deref().is_none_or(|q| query.contains(q))
+    }
+}
+
 fn port_in(ports: &Option<Vec<u16>>, port: u16) -> bool {
     ports.as_ref().is_none_or(|p| p.contains(&port))
 }
@@ -350,13 +421,18 @@ impl Interceptor {
             consent,
             net,
             secrets,
-            settings,
             ca: load_ca(state_dir)?,
             leaves: Default::default(),
             entries: Default::default(),
             armed: Default::default(),
             kick: Default::default(),
             upstream: RwLock::new(client_config(&[])),
+            http_deny: settings
+                .http_deny
+                .iter()
+                .filter_map(|r| HttpRule::parse(r))
+                .collect(),
+            settings,
         }))
     }
 
@@ -756,6 +832,23 @@ impl Interceptor {
         if !allowed {
             return text(403, MSG_DENIED);
         }
+        if let Some(r) = self.http_deny.iter().find(|r| {
+            r.matches(
+                parts.method.as_str(),
+                &host,
+                parts.uri.path(),
+                parts.uri.query().unwrap_or(""),
+            )
+        }) {
+            tracing::info!("http rule denied {} {host}: {}", parts.method, r.raw);
+            return text(
+                403,
+                &format!(
+                    "msks: blocked by HTTP rule `{}`; the request was not forwarded.\n",
+                    r.raw
+                ),
+            );
+        }
         let entries = self.entries_of(&ctx.ws);
         match self.swap(ctx, &host, &entries, &mut parts).await {
             Ok(true) if ctx.sni.is_some() => {
@@ -928,6 +1021,23 @@ mod tests {
         assert!(!dest_covers(&d, "x.api.test"));
         assert!(dest_covers(&d, "a.corp.test") && dest_covers(&d, "corp.test"));
         assert!(!dest_covers(&d, "evilcorp.test"));
+    }
+
+    #[test]
+    fn http_rules_match_method_host_path_query() {
+        let r = HttpRule::parse("POST api.test/repos/**?force").unwrap();
+        assert!(r.matches("POST", "api.test", "/repos/a/b", "force=1"));
+        assert!(!r.matches("GET", "api.test", "/repos/a/b", "force=1"));
+        assert!(!r.matches("POST", "api.test", "/repos/a", "x=1"));
+        let w = HttpRule::parse("*.cdn.test/a/*").unwrap();
+        assert!(w.matches("GET", "x.cdn.test", "/a/b", ""));
+        assert!(!w.matches("GET", "x.y.cdn.test", "/a/b", ""));
+        assert!(!w.matches("GET", "x.cdn.test", "/a/b/c", ""));
+        assert!(
+            HttpRule::parse("**")
+                .unwrap()
+                .matches("PUT", "any.test", "/", "")
+        );
     }
 
     #[test]

@@ -412,6 +412,9 @@ pub struct NetSettings {
     /// How long unlocked secret plaintext lives in the daemon (0: while an
     /// operator websocket is connected).
     pub secret_unlock_timeout_s: u64,
+    /// sbx-style HTTP deny rules (`MSKSD_HTTP_DENY`, `;`-separated):
+    /// `[METHOD ]host[/path][?query]`, `*` one label/segment, `**` anything.
+    pub http_deny: Vec<String>,
 }
 
 impl Default for NetSettings {
@@ -435,6 +438,7 @@ impl Default for NetSettings {
             interceptor_port: 8643,
             probe_port: 8644,
             secret_unlock_timeout_s: 86400,
+            http_deny: Vec::new(),
         }
     }
 }
@@ -522,6 +526,12 @@ impl NetSettings {
                 "MSKSD_SECRET_STORE_UNLOCK_TIMEOUT_S",
                 d.secret_unlock_timeout_s,
             )?,
+            http_deny: get(env, "MSKSD_HTTP_DENY", "")
+                .split(';')
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(String::from)
+                .collect(),
         })
     }
 }
