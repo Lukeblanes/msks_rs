@@ -225,6 +225,8 @@ Queda fuera, asignado: URL como origen de imagen y zstd (fase 9); tests de xz/bz
 - Websockets: events, console, forward.
 - Comprobación: montar un directorio del host, `ssh` y `rsync` funcionando.
 
+**Estado fase 5 (en curso):** hecho y probado con fake-ch: vocabulario de mounts, plan con `MSKSD_MOUNT_HOST_ROOTS`, procesos virtiofsd y dispositivos `fs` en el driver, renovación de la semilla por `seed-mounts.sha`, `POST /workspaces/{id}/mounts`, `mount_issues` en las filas, CLI de mounts y e2e (`host_mounts_lifecycle`). No probado: virtiofsd real y montaje en el guest (sin KVM ni virtiofsd aquí). Falta: bus de eventos y websocket `/events`, websockets `console` y `forward` (con `forward.opened/closed`), proxies persistentes `-L/-R`, `msks forward/ssh/rsync`, CLI de home/root, carril `virtiofsd-as`. Nota de memoria: el e2e de home subía 2 GiB con `curl --data-binary @fichero` (carga todo en RAM); ahora usa `-T`. Ejecutar los tests crate a crate con `CARGO_BUILD_JOBS=2` y `ulimit -v`.
+
 ### Fase 6: consentimiento de egress
 - NFQUEUE, modos `static` e `interactive`, duraciones, bus de eventos,
   decider de línea de comandos.
