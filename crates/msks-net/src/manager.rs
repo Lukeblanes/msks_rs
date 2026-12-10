@@ -190,6 +190,7 @@ impl NetManager {
             guest_ip: att.guest_ip,
             upstream,
             timeout: Duration::from_secs_f64(s.dns_timeout_s),
+            gate: None,
         });
         Ok(vec![
             tokio::spawn(async move { dhcp.serve(dhcp_sock).await }),

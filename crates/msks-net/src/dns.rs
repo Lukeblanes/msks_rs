@@ -32,7 +32,7 @@ pub fn upstream_from_resolv(path: &std::path::Path) -> Option<SocketAddrV4> {
 }
 
 /// One workspace's resolver.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DnsForwarder {
     /// The tap address the resolver listens on (also the `host.msks` answer).
     pub tap_ip: Ipv4Addr,
@@ -40,6 +40,8 @@ pub struct DnsForwarder {
     pub guest_ip: Ipv4Addr,
     pub upstream: SocketAddrV4,
     pub timeout: Duration,
+    /// Consent gate for static/interactive workspaces.
+    pub gate: Option<crate::consent::DnsGate>,
 }
 
 impl DnsForwarder {
@@ -84,9 +86,10 @@ impl DnsForwarder {
             let query = buf[..n].to_vec();
             let (me, sock) = (self.clone(), sock.clone());
             tokio::spawn(async move {
-                let answer = match me.local_answer(&query) {
-                    Some(a) => Some(a),
-                    None => me.exchange(&query).await,
+                let answer = match (me.local_answer(&query), &me.gate) {
+                    (Some(a), _) => Some(a),
+                    (None, Some(g)) => g.handle(&query, || me.exchange(&query)).await,
+                    (None, None) => me.exchange(&query).await,
                 };
                 if let Some(a) = answer {
                     let _ = sock.send_to(&a, from).await;
@@ -107,6 +110,7 @@ mod tests {
             guest_ip: Ipv4Addr::LOCALHOST,
             upstream,
             timeout: Duration::from_millis(500),
+            gate: None,
         }
     }
 

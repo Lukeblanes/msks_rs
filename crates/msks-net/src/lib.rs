@@ -3,6 +3,7 @@
 //! Derived from msks (https://github.com/mcdonc/msks, MIT, Chris McDonough).
 
 pub mod alloc;
+pub mod consent;
 pub mod dhcp;
 pub mod dns;
 pub mod dnsmsg;
