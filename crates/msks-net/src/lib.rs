@@ -7,6 +7,7 @@ pub mod consent;
 pub mod dhcp;
 pub mod dns;
 pub mod dnsmsg;
+pub mod flows;
 pub mod manager;
 pub mod names;
 pub mod nfq;
