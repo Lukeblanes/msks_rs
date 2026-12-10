@@ -4,6 +4,9 @@
 //! decider and shows held requests above the tabs. The Secrets tab mints,
 //! renews, revokes and unlocks placeholders (the key is the CLI's
 //! `MSKSC_IDENTITY_FILE`; its passphrase, if any, is asked in the window).
+//! The Workspaces tab shows each workspace's secret coverage (`all`: it
+//! also takes the daemon-wide placeholders; `scoped`: only those minted
+//! for it) and switches the selected one.
 //! The window also unlocks by itself at start, like the Python GUI: quiet
 //! when nothing is locked or no key is set, the passphrase asked at most
 //! once per session, and one re-run when the daemon comes back.
@@ -70,6 +73,8 @@ pub enum Msg {
     Loaded(usize, Result<Vec<Vec<String>>, String>),
     Select(usize),
     Act(&'static str),
+    /// Set the selected workspace's secret coverage (`all`/`scoped`).
+    Coverage(&'static str),
     Done(Result<String, String>),
     Held(Held),
     Resolved(String),
@@ -143,6 +148,35 @@ fn mint_body(f: &MintForm, ws: Option<&str>) -> Result<Value, String> {
         b["workspaces"] = json!([ws]);
     }
     Ok(b)
+}
+
+/// Workspaces tab rows: name, status, secret coverage, id (last).
+fn workspace_rows(v: &Value) -> Vec<Vec<String>> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            let s = |k: &str| w[k].as_str().unwrap_or("").to_string();
+            vec![
+                s("name"),
+                s("status"),
+                format!(
+                    "secrets: {}",
+                    w["secret_coverage"].as_str().unwrap_or("all")
+                ),
+                s("id"),
+            ]
+        })
+        .collect()
+}
+
+/// The coverage the toggle sets on a workspace whose row reads `cell`.
+fn other_coverage(cell: &str) -> &'static str {
+    if cell.ends_with("scoped") {
+        "all"
+    } else {
+        "scoped"
+    }
 }
 
 /// Secrets tab rows: scope/name, dests, expiry, lock state, id (last).
@@ -404,6 +438,8 @@ async fn load(c: Arc<Client>, tab: usize, path: String) -> Msg {
                 .collect()
         } else if tab == 1 {
             secret_rows(&v)
+        } else if tab == 0 {
+            workspace_rows(&v)
         } else {
             rows_from_json(tab, &v)
         }),
@@ -510,7 +546,7 @@ impl Gui {
             Msg::Select(i) => {
                 self.sel = Some(i);
                 if self.tab == 0 {
-                    let ws = self.rows.get(i).map(|r| r[2].clone());
+                    let ws = self.rows.get(i).and_then(|r| r.last().cloned());
                     if ws != self.ws {
                         // The decider subscription follows the selection.
                         self.held.clear();
@@ -529,6 +565,20 @@ impl Gui {
                 };
                 let p = format!("/api/v1/workspaces/{id}/{verb}");
                 call_task(self.c.clone(), Method::POST, p, None, verb.into())
+            }
+            Msg::Coverage(v) => {
+                let Some(id) = self.ws.clone() else {
+                    return Task::none();
+                };
+                let p = format!("/api/v1/workspaces/{id}/secret-coverage");
+                let body = json!({"secret_coverage": v});
+                call_task(
+                    self.c.clone(),
+                    Method::PUT,
+                    p,
+                    Some(body),
+                    format!("coverage {v}"),
+                )
             }
             Msg::Done(r) => {
                 self.status_err = false;
@@ -779,6 +829,17 @@ impl Gui {
             actions = actions
                 .push(button("Start").on_press(Msg::Act("start")))
                 .push(button("Stop").on_press(Msg::Act("stop")));
+            // The picked workspace's row says which way the toggle goes.
+            let cov = self
+                .rows
+                .iter()
+                .find(|r| r.last() == self.ws.as_ref())
+                .map(|r| other_coverage(&r[2]));
+            let label = match cov {
+                Some("all") => "Take all secrets",
+                _ => "Only scoped secrets",
+            };
+            actions = actions.push(button(label).on_press_maybe(cov.map(Msg::Coverage)));
         }
         let mut secrets = Column::new().spacing(6);
         if self.tab == 1 {
@@ -1025,6 +1086,31 @@ mod tests {
             let e = mint_body(&f, ws).unwrap_err();
             assert!(e.contains(err), "{e}");
         }
+    }
+
+    #[test]
+    fn workspace_rows_show_coverage_and_carry_the_id_last() {
+        let v = json!([
+            {"id": "w1", "name": "a", "status": "running", "secret_coverage": "scoped"},
+            {"id": "w2", "name": "b", "status": "stopped", "secret_coverage": "all"},
+            {"id": "w3", "name": "c", "status": "stopped"},
+        ]);
+        let rows = workspace_rows(&v);
+        assert_eq!(rows[0], ["a", "running", "secrets: scoped", "w1"]);
+        assert_eq!(rows[1][2], "secrets: all");
+        assert_eq!(rows[2][2], "secrets: all", "the daemon's default");
+        assert_eq!(other_coverage(&rows[0][2]), "all");
+        assert_eq!(other_coverage(&rows[1][2]), "scoped");
+    }
+
+    #[test]
+    fn selecting_a_workspace_keeps_its_id_not_its_coverage() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let row =
+            |n: &str, id: &str| vec![n.into(), "stopped".into(), "secrets: all".into(), id.into()];
+        let _ = g.update(Msg::Loaded(0, Ok(vec![row("a", "w1"), row("b", "w2")])));
+        let _ = g.update(Msg::Select(1));
+        assert_eq!(g.ws.as_deref(), Some("w2"));
     }
 
     #[test]
