@@ -43,7 +43,7 @@ if [ "${1:-}" != "--inner" ]; then
   command -v docker >/dev/null || { echo "FAIL: docker not found" >&2; exit 2; }
   mkdir -p "$cache"
   [ -c /dev/net/tun ] || { echo "FAIL: /dev/net/tun not found on this host" >&2; exit 2; }
-  exec docker run --rm --device /dev/kvm --device /dev/net/tun \
+  exec docker run --rm --memory 4g -e CARGO_BUILD_JOBS=2 --device /dev/kvm --device /dev/net/tun \
     --cap-add NET_ADMIN --cap-add NET_RAW --sysctl net.ipv4.ip_forward=1 \
     -v "$repo":/src:ro -v "$cache":/cache \
     -e RUSTUP_TOOLCHAIN=stable \
@@ -198,7 +198,7 @@ echo "---- guest report"; grep -E '^(SEED|NET)-' "$WORK/console.log" || true; ec
 grep -q '^SEED-MOUNT' "$WORK/console.log" || fail "guest could not mount the cidata disk (kernel without iso9660?)"
 grep -q 'SEED-FILE user-data' "$WORK/console.log" || fail "seed has no user-data"
 grep -q '^SEED-USER-DATA | #!/bin/sh' "$WORK/console.log" || fail "seed user-data is not the msks seed script"
-grep -q 'SEED-USER-DATA | key=.ssh-ed25519 .*msks-test' "$WORK/console.log" || fail "the ssh key is not in the seed"
+grep -q 'SEED-USER-DATA | key=.ssh-ed25519 .*msks-client:real1' "$WORK/console.log" || fail "the ssh key is not in the seed"
 echo "ok: guest mounted the cidata disk and printed its user-data"
 grep -q '^NET-LEASE ' "$WORK/console.log" || fail "no DHCP lease"
 grep -q '^NET-HOSTMSKS-OK' "$WORK/console.log" || fail "host.msks did not resolve to the gateway"
