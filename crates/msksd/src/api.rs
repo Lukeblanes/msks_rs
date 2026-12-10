@@ -30,6 +30,7 @@ pub struct AppState {
     pub consent: Arc<crate::consent::ConsentEngine>,
     pub proxies: crate::proxies::Proxies,
     pub secrets: Arc<crate::secrets::SecretState>,
+    pub interceptor: Arc<crate::interceptor::Interceptor>,
 }
 
 /// An error answered as `{"detail": ...}` like FastAPI's.

@@ -299,12 +299,56 @@ fn mounts_mark(dir: &Path) -> PathBuf {
 /// Blocks of the subsystems that ride the seed (mounts now; CA and LLM
 /// environment come later). `with_prune` bakes the empty mounts block so
 /// the last mount's units are removed on a renewal.
-fn seed_extra(spec: &VmSpec, with_prune: bool) -> String {
-    if spec.mounts.is_empty() && !with_prune {
+fn seed_extra(spec: &VmSpec, settings: &VmmSettings, with_prune: bool) -> String {
+    let mut out = if spec.mounts.is_empty() && !with_prune {
         String::new()
     } else {
         mounts::mounts_seed_block(&spec.mounts)
+    };
+    out.push_str(&interceptor_ca_block(&settings.state_dir));
+    out
+}
+
+/// The interceptor CA the guest must trust so the proxy can swap secrets in
+/// TLS: planted at `/etc/msks/interceptor-ca.crt`, folded into a bundle with
+/// the system roots, exported for the common clients, and added to the
+/// system store where the distro has a tool for it. Empty while the daemon
+/// has not minted a CA.
+pub fn interceptor_ca_block(state_dir: &Path) -> String {
+    let Ok(pem) = std::fs::read_to_string(state_dir.join("interceptor-ca.crt")) else {
+        return String::new();
+    };
+    if pem.contains("MSKS_CA_EOF") {
+        return String::new();
     }
+    format!(
+        r#"# msks: trust the interceptor CA.
+mkdir -p /etc/msks
+cat > /etc/msks/interceptor-ca.crt <<'MSKS_CA_EOF'
+{pem}MSKS_CA_EOF
+: > /etc/msks/interceptor-ca.folded
+for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+  if [ -f "$b" ]; then cat "$b" >> /etc/msks/interceptor-ca.folded; break; fi
+done
+cat /etc/msks/interceptor-ca.crt >> /etc/msks/interceptor-ca.folded
+mkdir -p /etc/profile.d
+cat > /etc/profile.d/msks-interceptor-ca.sh <<'MSKS_CA_EOF'
+export SSL_CERT_FILE=/etc/msks/interceptor-ca.folded
+export CURL_CA_BUNDLE=/etc/msks/interceptor-ca.folded
+export REQUESTS_CA_BUNDLE=/etc/msks/interceptor-ca.folded
+export GIT_SSL_CAINFO=/etc/msks/interceptor-ca.folded
+export NODE_EXTRA_CA_CERTS=/etc/msks/interceptor-ca.crt
+MSKS_CA_EOF
+if command -v update-ca-certificates >/dev/null 2>&1; then
+  mkdir -p /usr/local/share/ca-certificates
+  cp /etc/msks/interceptor-ca.crt /usr/local/share/ca-certificates/msks-interceptor-ca.crt
+  update-ca-certificates >/dev/null 2>&1 || true
+elif command -v update-ca-trust >/dev/null 2>&1; then
+  cp /etc/msks/interceptor-ca.crt /etc/pki/ca-trust/source/anchors/msks-interceptor-ca.crt
+  update-ca-trust >/dev/null 2>&1 || true
+fi
+"#
+    )
 }
 
 /// Whether the baked mount set differs from the spec's: a present marker
@@ -324,7 +368,7 @@ pub fn seed_bake_pending(spec: &VmSpec, settings: &VmmSettings) -> bool {
         let dir = seed.parent().unwrap_or(Path::new("."));
         return mounts_stale(dir, &mounts::mounts_fingerprint(&spec.mounts));
     }
-    seed_wanted(spec, &seed_extra(spec, false))
+    seed_wanted(spec, &seed_extra(spec, settings, false))
 }
 
 /// The instance-id suffix a renewal pins: keyed to the mount set and the
@@ -352,12 +396,12 @@ pub async fn ensure_seed(spec: &VmSpec, settings: &VmmSettings) -> Result<bool> 
             return Ok(false);
         }
         let suffix = renewal_suffix(&fp, spec.seed_epoch);
-        let extra = seed_extra(spec, true);
+        let extra = seed_extra(spec, settings, true);
         create_seed(spec, settings, &extra, &target, Some(&suffix)).await?;
         std::fs::write(mounts_mark(dir), &fp).map_err(io)?;
         return Ok(true);
     }
-    let extra = seed_extra(spec, false);
+    let extra = seed_extra(spec, settings, false);
     if !seed_wanted(spec, &extra) {
         return Ok(false);
     }
@@ -562,5 +606,22 @@ mod tests {
         assert_eq!(a.len(), 12);
         assert_ne!(a, renewal_suffix("fp", 2));
         assert_ne!(a, renewal_suffix("fq", 1));
+    }
+
+    #[test]
+    fn interceptor_ca_block_needs_the_ca_and_plants_it() {
+        let d = std::env::temp_dir().join(format!("msks-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(interceptor_ca_block(&d), "");
+        std::fs::write(
+            d.join("interceptor-ca.crt"),
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let b = interceptor_ca_block(&d);
+        assert!(
+            b.contains("AAAA") && b.contains("SSL_CERT_FILE") && b.contains("NODE_EXTRA_CA_CERTS")
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

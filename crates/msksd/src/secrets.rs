@@ -433,6 +433,7 @@ fn publish(st: &Shared2, event: &str, row: &Value, audit_id: i64, extra: Value) 
     }
     st.hub
         .publish(event, data, row["owner_uid"].as_u64().map(|u| u as u32));
+    st.interceptor.kick();
 }
 
 type Shared2 = std::sync::Arc<crate::api::AppState>;
@@ -495,6 +496,7 @@ pub async fn renew(
     let d = deadline_text(b.ttl_s);
     db(&st, move |s| s.renew_placeholder(id, Some(&d))).await?;
     let row = row_or_404(&st, id, caller).await?;
+    st.interceptor.kick();
     Ok(Json(view(&row, false)))
 }
 
@@ -755,6 +757,7 @@ pub async fn set_coverage(
     if !db(&st, move |s| s.set_secret_coverage(&id, &v)).await? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no such workspace"));
     }
+    st.interceptor.kick();
     Ok(Json(
         json!({"workspace_id": w.id, "secret_coverage": b.secret_coverage}),
     ))

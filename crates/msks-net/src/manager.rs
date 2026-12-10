@@ -615,6 +615,14 @@ impl NetManager {
             .unwrap_or_default()
     }
 
+    /// Workspaces currently attached, with their tap addressing.
+    pub fn attached(&self) -> Vec<(String, Attachment, Option<u16>)> {
+        let live = self.live.lock().unwrap();
+        live.iter()
+            .map(|(k, l)| (k.clone(), l.att.clone(), l.intercept))
+            .collect()
+    }
+
     pub fn attachment(&self, id: &str) -> Option<Attachment> {
         self.live.lock().unwrap().get(id).map(|l| l.att.clone())
     }

@@ -10,6 +10,7 @@ mod egress_api;
 mod events;
 mod forward;
 mod images_api;
+mod interceptor;
 mod proxies;
 mod resize;
 mod secrets;
@@ -176,14 +177,25 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     if let Some(n) = driver.net() {
         n.set_consent(consent.port());
     }
+    let secrets = Arc::new(secrets::SecretState::new(
+        net_settings.secret_unlock_timeout_s,
+    ));
+    let interceptor = interceptor::Interceptor::new(
+        store.clone(),
+        hub.clone(),
+        consent.port(),
+        driver.net().cloned(),
+        secrets.clone(),
+        net_settings.clone(),
+        &vmm.state_dir,
+    )?;
     let state = Arc::new(api::AppState {
+        interceptor: interceptor.clone(),
         catalog_lock: tokio::sync::Mutex::new(()),
         hub,
         consent,
         proxies: Default::default(),
-        secrets: Arc::new(secrets::SecretState::new(
-            net_settings.secret_unlock_timeout_s,
-        )),
+        secrets,
         store,
         driver,
         vmm,
@@ -192,6 +204,7 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     });
     secrets::seed_probe(&state).await;
     secrets::spawn_sweep(&state);
+    interceptor.spawn();
     let mut tasks = tokio::task::JoinSet::new();
     if let Some(path) = state.server.socket.clone() {
         let st = state.clone();

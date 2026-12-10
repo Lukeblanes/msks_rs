@@ -23,7 +23,7 @@ pub struct TlsFiles {
     pub ca: PathBuf,
 }
 
-fn write(path: &Path, data: &str, mode: u32) -> std::io::Result<()> {
+pub(crate) fn write(path: &Path, data: &str, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let _ = std::fs::remove_file(path);
     let mut f = std::fs::OpenOptions::new()
@@ -42,8 +42,12 @@ fn name(cn: &str) -> DistinguishedName {
 }
 
 fn ca_params() -> CertificateParams {
+    ca_params_cn("msksd local CA")
+}
+
+pub(crate) fn ca_params_cn(cn: &str) -> CertificateParams {
     let mut p = CertificateParams::default();
-    p.distinguished_name = name("msksd local CA");
+    p.distinguished_name = name(cn);
     p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     p.not_before = OffsetDateTime::now_utc() - Duration::hours(1);
@@ -52,8 +56,14 @@ fn ca_params() -> CertificateParams {
 }
 
 pub fn generate_ca() -> Result<(String, String, rcgen::Certificate, KeyPair), rcgen::Error> {
+    generate_ca_cn("msksd local CA")
+}
+
+pub(crate) fn generate_ca_cn(
+    cn: &str,
+) -> Result<(String, String, rcgen::Certificate, KeyPair), rcgen::Error> {
     let key = KeyPair::generate()?;
-    let cert = ca_params().self_signed(&key)?;
+    let cert = ca_params_cn(cn).self_signed(&key)?;
     Ok((cert.pem(), key.serialize_pem(), cert, key))
 }
 
