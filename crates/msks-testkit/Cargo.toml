@@ -1,0 +1,21 @@
+[package]
+name = "msks-testkit"
+description = "Test doubles for msks-rs (fake cloud-hypervisor)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+msks-core.workspace = true
+msks-vmm.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "msks-vmm"
+description = "cloud-hypervisor driver for msks-rs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+msks-core.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

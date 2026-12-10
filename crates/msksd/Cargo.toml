@@ -1,0 +1,18 @@
+[package]
+name = "msksd"
+description = "msks daemon (Rust rewrite)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+msks-core.workspace = true
+msks-vmm.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

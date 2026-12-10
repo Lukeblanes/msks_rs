@@ -1,0 +1,17 @@
+[package]
+name = "msks-core"
+description = "Shared types, settings and errors for msks-rs (a Rust rewrite of msks)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
