@@ -93,6 +93,33 @@ pub struct VmShape {
     pub policy: Option<EgressPolicy>,
     pub queue: Option<u16>,
     pub remote_ports: Vec<u16>,
+    /// The interceptor's per-tap listener port while the workspace is armed.
+    pub intercept: Option<u16>,
+}
+
+/// Ports the interceptor owns while armed.
+pub const WEB_PORTS: &str = "{ 80, 443 }";
+
+/// Armed NAT half: the guest's TCP 80/443 redirect to the per-tap listener
+/// (the destination becomes the tap's own address).
+pub fn intercept_prerouting(tap: &str, port: u16) -> String {
+    format!(
+        "  chain intercept {{\n\
+         \x20   type nat hook prerouting priority dstnat; policy accept;\n\
+         \x20   iifname \"{tap}\" tcp dport {WEB_PORTS} redirect to :{port}\n\
+         \x20 }}\n"
+    )
+}
+
+/// QUIC stays dead while armed so nothing routes around the TCP redirect.
+pub fn intercept_quic_drop(tap: &str) -> String {
+    format!("    iifname \"{tap}\" udp dport 443 drop\n")
+}
+
+/// The redirected flow's destination is the tap address: admit the listener
+/// port, pinned to this guest and this tap address.
+pub fn intercept_input_accept(tap: &str, guest_ip: &str, tap_ip: &str, port: u16) -> String {
+    format!("    iifname \"{tap}\" ip saddr {guest_ip} ip daddr {tap_ip} tcp dport {port} accept\n")
 }
 
 /// One workspace's enforcement table.
@@ -152,6 +179,14 @@ pub fn vm_ruleset_with(
     let ipspecs = ip_spec_rules(tap, &policy);
     let allows = allow_matches(tap, &policy);
     let queue = queue_gate(tap, guest_ip, shape.queue);
+    let (prerouting, quic_drop, widen) = match shape.intercept {
+        Some(port) => (
+            intercept_prerouting(tap, port),
+            intercept_quic_drop(tap),
+            intercept_input_accept(tap, guest_ip, tap_ip, port),
+        ),
+        None => Default::default(),
+    };
     format!(
         "table inet {table} {{\n\
          {sets}\
@@ -159,6 +194,7 @@ pub fn vm_ruleset_with(
          \x20   type filter hook forward priority filter; policy accept;\n\
          \x20   oifname \"{tap}\" ct state established,related accept\n\
          {lockout}\
+         {quic_drop}\
          {established}\
          {ipspecs}\
          {allows}\
@@ -172,9 +208,11 @@ pub fn vm_ruleset_with(
          \x20   iifname \"{tap}\" udp dport 67 accept\n\
          \x20   iifname \"{tap}\" ip saddr {guest_ip} ip daddr {tap_ip} udp dport 53 accept\n\
          {admit}\
+         {widen}\
          \x20   iifname \"{tap}\" ip saddr {guest_ip} ct state established,related accept\n\
          \x20   iifname \"{tap}\" drop\n\
          \x20 }}\n\
+         {prerouting}\
          }}\n"
     )
 }
@@ -287,8 +325,37 @@ mod tests {
                 policy: Some(EgressPolicy::new("abc", mode, &specs)),
                 queue,
                 remote_ports: vec![],
+                intercept: None,
             },
         )
+    }
+
+    #[test]
+    fn armed_table_redirects_web_and_kills_quic() {
+        let t = vm_ruleset_with(
+            "abc",
+            "msks-x",
+            "10.0.0.1",
+            "10.0.0.2",
+            "eth0",
+            &VmShape {
+                intercept: Some(8643),
+                ..Default::default()
+            },
+        );
+        assert!(t.contains("chain intercept"));
+        assert!(t.contains("tcp dport { 80, 443 } redirect to :8643"));
+        assert!(t.contains("udp dport 443 drop"));
+        assert!(t.contains("ip daddr 10.0.0.2 tcp dport 8643 accept"));
+        let plain = vm_ruleset_with(
+            "abc",
+            "msks-x",
+            "10.0.0.1",
+            "10.0.0.2",
+            "eth0",
+            &VmShape::default(),
+        );
+        assert!(!plain.contains("intercept") && !plain.contains("udp dport 443"));
     }
 
     #[test]

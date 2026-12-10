@@ -39,6 +39,8 @@ struct Live {
     forwards: tokio_util::sync::CancellationToken,
     /// Remote-proxy ports admitted on the tap's ingress chain.
     remote_ports: Vec<u16>,
+    /// The interceptor's listener port while the workspace is armed.
+    intercept: Option<u16>,
     policy: Arc<RwLock<EgressPolicy>>,
     names: Arc<Names>,
     /// NFQUEUE number for this VM (`queue_base` + slice).
@@ -217,6 +219,7 @@ impl NetManager {
                     Live {
                         forwards: Default::default(),
                         remote_ports: Vec::new(),
+                        intercept: None,
                         net,
                         att: att.clone(),
                         tasks: b.tasks,
@@ -266,6 +269,7 @@ impl NetManager {
                 policy: Some(policy.clone()),
                 queue: nfq.as_ref().map(|_| queue),
                 remote_ports: Vec::new(),
+                intercept: None,
             },
         );
         tools::nft_install(
@@ -399,13 +403,14 @@ impl NetManager {
     /// Swap the tap's admission for exactly `ports` (live remote proxies),
     /// in one nft transaction.
     pub async fn set_remote_ports(&self, id: &str, ports: &[u16]) -> Result<()> {
-        let (att, policy, queue) = {
+        let (att, policy, queue, intercept) = {
             let live = self.live.lock().unwrap();
             match live.get(id) {
                 Some(l) => (
                     l.att.clone(),
                     l.policy.read().unwrap_or_else(|p| p.into_inner()).clone(),
                     l.nfq.as_ref().map(|_| l.queue),
+                    l.intercept,
                 ),
                 None => return Ok(()),
             }
@@ -420,6 +425,7 @@ impl NetManager {
                 policy: Some(policy),
                 queue,
                 remote_ports: ports.to_vec(),
+                intercept,
             },
         );
         tools::nft_replace(
@@ -441,7 +447,7 @@ impl NetManager {
     /// stops doing so. Consent pins made under the old mode are discarded by
     /// the table swap.
     pub async fn apply_policy(&self, id: &str, policy: EgressPolicy) -> Result<bool> {
-        let Some((att, queue, ports, shared, had_nfq)) = ({
+        let Some((att, queue, ports, shared, had_nfq, intercept)) = ({
             let live = self.live.lock().unwrap();
             live.get(id).map(|l| {
                 (
@@ -450,6 +456,7 @@ impl NetManager {
                     l.remote_ports.clone(),
                     l.policy.clone(),
                     l.nfq.is_some(),
+                    l.intercept,
                 )
             })
         }) else {
@@ -479,6 +486,7 @@ impl NetManager {
                 policy: Some(policy.clone()),
                 queue: using.then_some(queue),
                 remote_ports: ports,
+                intercept,
             },
         );
         tools::nft_replace(
@@ -509,6 +517,48 @@ impl NetManager {
             l.nfq = None;
         }
         Ok(true)
+    }
+
+    /// Arm (`Some(port)`) or disarm the interceptor for a live workspace: one
+    /// nft transaction swaps the table with or without the web redirect.
+    pub async fn apply_interception(&self, id: &str, port: Option<u16>) -> Result<()> {
+        let (att, policy, queue, ports) = {
+            let live = self.live.lock().unwrap();
+            match live.get(id) {
+                Some(l) => (
+                    l.att.clone(),
+                    l.policy.read().unwrap_or_else(|p| p.into_inner()).clone(),
+                    l.nfq.as_ref().map(|_| l.queue),
+                    l.remote_ports.clone(),
+                ),
+                None => return Ok(()),
+            }
+        };
+        let text = nft::vm_ruleset_with(
+            id,
+            &att.tap,
+            &att.guest_ip.to_string(),
+            &att.tap_ip.to_string(),
+            &self.settings.uplink,
+            &nft::VmShape {
+                policy: Some(policy),
+                queue,
+                remote_ports: ports,
+                intercept: port,
+            },
+        );
+        tools::nft_replace(
+            &self.settings,
+            &self.state_dir,
+            &alloc::table_name(id),
+            &text,
+            &format!("nft interception for {id}"),
+        )
+        .await?;
+        if let Some(l) = self.live.lock().unwrap().get_mut(id) {
+            l.intercept = port;
+        }
+        Ok(())
     }
 
     fn pins(&self, id: &str) -> Pins {
