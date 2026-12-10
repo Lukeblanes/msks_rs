@@ -9,6 +9,7 @@ mod consent;
 mod egress_api;
 mod events;
 mod forward;
+mod host;
 mod images_api;
 mod interceptor;
 mod llm;
@@ -44,6 +45,30 @@ struct Cli {
 enum Cmd {
     /// Run the daemon (the default when no subcommand is given).
     Serve,
+    /// Check the host for the tools and settings the daemon needs.
+    Doctor,
+    /// Install the deployment: packages, accounts, kernel settings, systemd unit.
+    Setup {
+        /// Stage files under this directory instead of the live system (commands are only printed).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Print the steps without doing anything.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        no_packages: bool,
+        #[arg(long)]
+        no_service: bool,
+        /// Reverse the install (state and accounts are kept).
+        #[arg(long)]
+        uninstall: bool,
+        /// Account to add to the msks and kvm groups (default: SUDO_USER).
+        #[arg(long)]
+        user: Option<String>,
+        /// Uplink interface for guest egress (default: the default route's).
+        #[arg(long)]
+        uplink: Option<String>,
+    },
     /// Drive one microVM directly (debug; reads MSKSD_* settings).
     Vm {
         #[command(subcommand)]
@@ -101,6 +126,34 @@ async fn main() -> Result<()> {
     let settings = VmmSettings::from_env(&env).map_err(anyhow::Error::msg)?;
     let action = match cli.command {
         None | Some(Cmd::Serve) => return serve(&env).await,
+        Some(Cmd::Doctor) => std::process::exit(host::run_doctor(&env)?),
+        Some(Cmd::Setup {
+            root,
+            dry_run,
+            no_packages,
+            no_service,
+            uninstall,
+            user,
+            uplink,
+        }) => {
+            // SAFETY: plain identity query.
+            if root.is_none() && !dry_run && unsafe { libc::geteuid() } != 0 {
+                anyhow::bail!("msksd setup must run as root (sudo), or use --dry-run / --root DIR");
+            }
+            let exe = std::env::current_exe()?.display().to_string();
+            let have_ch = host::Host::which(&host::RealHost, &settings.cloud_hypervisor).is_some();
+            let opts = host::SetupOpts {
+                no_packages,
+                no_service,
+                uninstall,
+                user: user.or_else(|| std::env::var("SUDO_USER").ok()),
+                uplink: uplink.or_else(host::detect_uplink),
+                install_dir: "/usr/local/bin".into(),
+            };
+            let steps = host::plan(&host::RealHost, &opts, &exe, have_ch);
+            host::execute(&steps, root.as_deref(), dry_run)?;
+            return Ok(());
+        }
         Some(Cmd::Vm { action }) => action,
     };
     let driver = make_driver(settings, &env)?;
