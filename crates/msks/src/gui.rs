@@ -2,9 +2,11 @@
 //! with iced. Same tabs and rows as the TUI (`crate::tui`), plus the egress
 //! decider: while a workspace is selected the window registers as its
 //! decider and shows held requests above the tabs. The Secrets tab mints,
-//! renews and revokes placeholders.
+//! renews, revokes and unlocks placeholders (the key is the CLI's
+//! `MSKSC_IDENTITY_FILE`; its passphrase, if any, is asked in the window).
 
 use crate::client::Client;
+use crate::secret::{Opened, open_pending, unlock_body};
 use crate::tui::{TABS, rows_from_json};
 use futures_util::StreamExt;
 use hyper::Method;
@@ -23,6 +25,9 @@ pub struct Held {
     host: String,
     port: u64,
 }
+
+/// The passphrase prompt's input, focused when it appears.
+const PASS_ID: &str = "unlock-passphrase";
 
 /// The verdict buttons: label, decision, duration.
 const VERDICTS: [(&str, &str, &str); 4] = [
@@ -52,6 +57,7 @@ pub enum Field {
     Value,
     Ttl,
     RenewTtl,
+    Passphrase,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +81,12 @@ pub enum Msg {
     Revoke,
     RevokeConfirmed,
     RevokeCancel,
+    /// Start an unlock; `UnlockPass` retries it with the typed passphrase.
+    Unlock,
+    NeedPassphrase(String),
+    UnlockPass,
+    UnlockCancel,
+    Unlocked(Result<String, String>),
 }
 
 /// The mint request body, or what is missing.
@@ -149,6 +161,88 @@ fn secret_rows(v: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The unlock outcome line: what opened, what this key cannot open
+/// (another operator's rows), what failed to parse (re-mint those).
+fn unlock_line(o: &Opened) -> String {
+    let mut l = if o.items.is_empty() {
+        let n = o.left.len() + o.corrupt.len();
+        format!("this key opens none of the {n} locked placeholder(s)")
+    } else {
+        let names: Vec<&str> = o.items.iter().map(|(_, n, _)| n.as_str()).collect();
+        format!("unlocked: {}", names.join(", "))
+    };
+    if !o.left.is_empty() && !o.items.is_empty() {
+        l += &format!("; still locked (not this key): {}", o.left.join(", "));
+    }
+    if !o.corrupt.is_empty() {
+        l += &format!("; unreadable, re-mint: {}", o.corrupt.join(", "));
+    }
+    l
+}
+
+/// Whether `GET /secrets/pending` holds a row the daemon has no plaintext
+/// for.
+fn any_locked(pending: &Value) -> bool {
+    pending
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| r["unlocked"] != true && r["blobs"].as_array().is_some_and(|b| !b.is_empty()))
+}
+
+/// The unlock flow (the CLI's `msks secret unlock`): the pending rows
+/// first, so a warm store reads no key file; an encrypted key without
+/// `pass` ends in a passphrase prompt; then decrypt and upload.
+async fn unlock_flow(c: Arc<Client>, pass: Option<String>) -> Msg {
+    let r: Result<String, String> = async {
+        let pending = match c
+            .request(Method::GET, "/api/v1/secrets/pending", None)
+            .await
+        {
+            Ok((st, v)) if st < 400 => v,
+            Ok((st, v)) => return Err(format!("{st} {}", v["detail"])),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !any_locked(&pending) {
+            return Ok("nothing is locked".into());
+        }
+        let path = crate::secret::identity_path().map_err(|e| e.to_string())?;
+        let key = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let enc = msks_age::key_is_encrypted(&key).map_err(|e| format!("{path}: {e}"))?;
+        if enc && pass.as_deref().is_none_or(str::is_empty) {
+            return Err(String::new());
+        }
+        let opened = tokio::task::spawn_blocking(move || open_pending(&pending, &key, pass))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        if !opened.items.is_empty() {
+            match c
+                .request(
+                    Method::POST,
+                    "/api/v1/secrets/unlock",
+                    Some(unlock_body(&opened.items)),
+                )
+                .await
+            {
+                Ok((st, _)) if st < 400 => {}
+                Ok((st, v)) => return Err(format!("{st} {}", v["detail"])),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(unlock_line(&opened))
+    }
+    .await;
+    match r {
+        // The empty error is the one that asks for the passphrase.
+        Err(e) if e.is_empty() => {
+            Msg::NeedPassphrase(std::env::var("MSKSC_IDENTITY_FILE").unwrap_or_default())
+        }
+        Ok(l) => Msg::Unlocked(Ok(l)),
+        Err(e) => Msg::Unlocked(Err(format!("unlock: {e}"))),
+    }
+}
+
 /// One API call whose outcome is a status line.
 fn call_task(
     c: Arc<Client>,
@@ -189,6 +283,10 @@ pub struct Gui {
     secret: Option<String>,
     renew_ttl: String,
     confirm_revoke: bool,
+    /// The key file whose passphrase the window is asking for, while it asks.
+    pass_for: Option<String>,
+    /// Wiped after each attempt.
+    passphrase: String,
 }
 
 /// An `/events` frame as a decider message, if it is one.
@@ -293,6 +391,8 @@ impl Gui {
             secret: None,
             renew_ttl: "3600".into(),
             confirm_revoke: false,
+            pass_for: None,
+            passphrase: String::new(),
         };
         let t = g.refresh();
         (g, t)
@@ -320,6 +420,8 @@ impl Gui {
                 self.sentinel = None;
                 self.secret = None;
                 self.confirm_revoke = false;
+                self.pass_for = None;
+                self.passphrase.clear();
                 self.refresh()
             }
             Msg::Tick => self.refresh(),
@@ -405,6 +507,7 @@ impl Gui {
                     Field::Value => &mut self.mint.value,
                     Field::Ttl => &mut self.mint.ttl,
                     Field::RenewTtl => &mut self.renew_ttl,
+                    Field::Passphrase => &mut self.passphrase,
                 } = v;
                 Task::none()
             }
@@ -493,6 +596,41 @@ impl Gui {
                 let p = format!("/api/v1/secrets/{id}");
                 call_task(self.c.clone(), Method::DELETE, p, None, "revoke".into())
             }
+            Msg::Unlock => {
+                self.status = "unlocking…".into();
+                self.status_err = false;
+                Task::perform(unlock_flow(self.c.clone(), None), |m| m)
+            }
+            Msg::NeedPassphrase(path) => {
+                self.pass_for = Some(path);
+                self.status = "the key asks for its passphrase".into();
+                self.status_err = false;
+                text_input::focus(PASS_ID)
+            }
+            Msg::UnlockPass => {
+                if self.passphrase.is_empty() {
+                    return Task::none();
+                }
+                let pass = std::mem::take(&mut self.passphrase);
+                self.pass_for = None;
+                self.status = "unlocking…".into();
+                self.status_err = false;
+                Task::perform(unlock_flow(self.c.clone(), Some(pass)), |m| m)
+            }
+            Msg::UnlockCancel => {
+                self.pass_for = None;
+                self.passphrase.clear();
+                self.status = "unlock cancelled".into();
+                self.status_err = false;
+                Task::none()
+            }
+            Msg::Unlocked(r) => {
+                self.pass_for = None;
+                self.passphrase.clear();
+                self.status_err = false;
+                self.status = r.unwrap_or_else(|e| e);
+                self.refresh()
+            }
         }
     }
 
@@ -560,7 +698,27 @@ impl Gui {
                     )
                     .push(button("Renew").on_press_maybe(picked.then_some(Msg::Renew)))
                     .push(button("Revoke").on_press_maybe(picked.then_some(Msg::Revoke)))
+                    .push(
+                        button("Unlock…")
+                            .on_press_maybe(self.pass_for.is_none().then_some(Msg::Unlock)),
+                    )
             };
+            if let Some(path) = &self.pass_for {
+                secrets = secrets.push(
+                    row![
+                        text(format!("passphrase for {path}:")),
+                        text_input("passphrase", &self.passphrase)
+                            .id(PASS_ID)
+                            .secure(true)
+                            .on_input(|v| Msg::Edit(Field::Passphrase, v))
+                            .on_submit(Msg::UnlockPass),
+                        button("Unlock").on_press(Msg::UnlockPass),
+                        button("Cancel").on_press(Msg::UnlockCancel),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
             let f = &self.mint;
             let scope = match &self.ws {
                 Some(w) => format!("Only workspace {w}"),
@@ -863,5 +1021,60 @@ mod tests {
         let _ = g.update(Msg::Minted(Err("mint: 422 no key".into())));
         assert_eq!(g.mint.value, "ghp_x");
         assert_eq!(g.status, "mint: 422 no key");
+    }
+
+    #[test]
+    fn unlock_line_names_what_opened_and_what_did_not() {
+        let o = |items: &[&str], left: &[&str], corrupt: &[&str]| Opened {
+            items: items
+                .iter()
+                .map(|n| (json!(1), n.to_string(), "v".into()))
+                .collect(),
+            left: left.iter().map(|s| s.to_string()).collect(),
+            corrupt: corrupt.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(
+            unlock_line(&o(&["*/GH", "w1/K"], &["*/X"], &[])),
+            "unlocked: */GH, w1/K; still locked (not this key): */X"
+        );
+        assert_eq!(
+            unlock_line(&o(&[], &["*/X"], &["*/B"])),
+            "this key opens none of the 2 locked placeholder(s); unreadable, re-mint: */B"
+        );
+    }
+
+    #[test]
+    fn only_rows_with_ciphertext_and_no_plaintext_count_as_locked() {
+        assert!(!any_locked(&json!([])));
+        assert!(!any_locked(&json!([{"unlocked": true, "blobs": [{}]}])));
+        assert!(!any_locked(&json!([{"unlocked": false, "blobs": []}])));
+        assert!(any_locked(&json!([{"unlocked": false, "blobs": [{}]}])));
+    }
+
+    #[test]
+    fn the_passphrase_prompt_is_wiped_after_use_and_on_leaving() {
+        let (mut g, _) = Gui::boot(Client::from_env().unwrap());
+        let _ = g.update(Msg::Tab(1));
+        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
+        assert_eq!(g.pass_for.as_deref(), Some("/k/id"));
+        // Enter with nothing typed does nothing.
+        let _ = g.update(Msg::UnlockPass);
+        assert!(g.pass_for.is_some());
+        let _ = g.update(Msg::Edit(Field::Passphrase, "hunter22".into()));
+        let _ = g.update(Msg::UnlockPass);
+        assert!(g.pass_for.is_none() && g.passphrase.is_empty());
+        let _ = g.update(Msg::Unlocked(Err(
+            "unlock: the private key's passphrase is wrong".into(),
+        )));
+        assert!(g.status.contains("passphrase is wrong"));
+        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
+        let _ = g.update(Msg::Edit(Field::Passphrase, "half".into()));
+        let _ = g.update(Msg::Tab(0));
+        assert!(g.pass_for.is_none() && g.passphrase.is_empty());
+        let _ = g.update(Msg::Tab(1));
+        let _ = g.update(Msg::NeedPassphrase("/k/id".into()));
+        let _ = g.update(Msg::Edit(Field::Passphrase, "half".into()));
+        let _ = g.update(Msg::UnlockCancel);
+        assert!(g.pass_for.is_none() && g.passphrase.is_empty());
     }
 }
