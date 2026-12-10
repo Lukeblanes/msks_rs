@@ -154,3 +154,15 @@ pub async fn nft_install(
     nft_delete_table(net, table, what).await?;
     nft_apply(net, dir, text, what).await
 }
+
+/// Run one `nft` invocation (consent element changes). With `absent_ok`, a
+/// missing element, set or table counts as success.
+pub async fn nft_cmd(
+    net: &NetSettings,
+    args: &[String],
+    what: &str,
+    absent_ok: bool,
+) -> Result<()> {
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run(&net.nft_tool, &a, what, absent_ok.then_some(ABSENT_TABLE)).await
+}
