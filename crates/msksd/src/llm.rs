@@ -282,10 +282,7 @@ impl Llm {
     /// The entry for a requested model name: by name, else the first.
     fn pick(&self, name: &str) -> Model {
         let ms = self.models();
-        ms.iter()
-            .find(|m| m.name == name)
-            .unwrap_or(&ms[0])
-            .clone()
+        ms.iter().find(|m| m.name == name).unwrap_or(&ms[0]).clone()
     }
 
     /// Keep one listener per attached workspace, on its tap.
@@ -304,7 +301,11 @@ impl Llm {
 
     async fn reconcile(self: &Arc<Self>) {
         let Some(net) = &self.net else { return };
-        let attached = if self.enabled() { net.attached() } else { Vec::new() };
+        let attached = if self.enabled() {
+            net.attached()
+        } else {
+            Vec::new()
+        };
         let mut ls = self.listeners.lock().unwrap();
         ls.retain(|ws, l| {
             let keep = attached.iter().any(|(w, a, _)| w == ws && a.tap_ip == l.ip);
