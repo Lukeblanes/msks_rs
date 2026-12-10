@@ -8,6 +8,7 @@ mod clone;
 mod events;
 mod forward;
 mod images_api;
+mod proxies;
 mod resize;
 mod server;
 mod tls;
@@ -159,6 +160,7 @@ async fn serve(env: &msks_core::settings::Env) -> Result<()> {
     let state = Arc::new(api::AppState {
         catalog_lock: tokio::sync::Mutex::new(()),
         hub: events::EventHub::new(),
+        proxies: Default::default(),
         store,
         driver: make_driver(vmm.clone(), env)?,
         vmm,

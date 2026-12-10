@@ -27,6 +27,7 @@ pub struct AppState {
     /// Serializes image imports and renames (the catalog swaps directories).
     pub catalog_lock: tokio::sync::Mutex<()>,
     pub hub: Arc<crate::events::EventHub>,
+    pub proxies: crate::proxies::Proxies,
 }
 
 /// An error answered as `{"detail": ...}` like FastAPI's.
@@ -95,6 +96,15 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/events", get(crate::events::events_ws))
+        .route("/api/v1/proxies", get(crate::proxies::list_all))
+        .route(
+            "/api/v1/workspaces/{id}/proxies",
+            get(crate::proxies::list_workspace).post(crate::proxies::create),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/proxies/{pid}",
+            axum::routing::patch(crate::proxies::update).delete(crate::proxies::delete),
+        )
         .route(
             "/api/v1/workspaces/{id}/console",
             get(crate::forward::console_ws),
@@ -739,6 +749,7 @@ async fn start_workspace(
     let (id, cpus, mem, root) = (w.id.clone(), w.cpus, w.mem_mib, w.root_mib);
     db(&st, move |s| s.set_booted_sizes(&id, cpus, mem, root)).await?;
     announce(&st, &w, "running").await?;
+    crate::proxies::start_workspace(&st, &w.id).await;
     Ok(Json(json!({"id": w.id, "status": "running"})))
 }
 
@@ -754,6 +765,7 @@ async fn stop_workspace(
         announce(&st, &w, &w.status).await?;
         return Err(e.into());
     }
+    crate::proxies::stop_workspace(&st, &w).await;
     announce(&st, &w, "stopped").await?;
     Ok(Json(json!({"id": w.id, "status": "stopped"})))
 }
@@ -768,6 +780,7 @@ async fn reset_workspace(
     if st.driver.shutdown(&w.id, None).await.is_err() {
         st.driver.kill(&w.id).await?;
     }
+    crate::proxies::stop_workspace(&st, &w).await;
     st.driver.reset(&w.id).await?;
     announce(&st, &w, "created").await?;
     Ok(Json(json!({"id": w.id, "status": "created"})))
@@ -783,6 +796,7 @@ async fn delete_workspace(
     if st.driver.shutdown(&w.id, None).await.is_err() {
         st.driver.kill(&w.id).await?;
     }
+    crate::proxies::stop_workspace(&st, &w).await;
     st.driver.cleanup(&w.id).await?;
     let id = w.id.clone();
     db(&st, move |s| s.delete_workspace(&id)).await?;

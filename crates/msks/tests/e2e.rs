@@ -113,7 +113,7 @@ fn unix_socket_lifecycle() {
 
     // An events subscriber sees the whole lifecycle.
     let mut ev = Command::new(env!("CARGO_BIN_EXE_msks"))
-        .args(["events", "--count", "7"])
+        .args(["events", "--count", "14"])
         .env("MSKSC_URL", &url)
         .env_remove("MSKSC_TOKEN")
         .stdout(std::process::Stdio::piped())
@@ -167,6 +167,52 @@ fn unix_socket_lifecycle() {
             o.stdout
         );
     }
+    {
+        let p = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let spec = format!("{p}:localhost:8080");
+        let (ok, out, err) = run(&["proxy", "add", "w1", "-L", &spec, "--label", "web"]);
+        assert!(
+            ok && out.contains("\"label\": \"web\"") && out.contains("\"status\": \"failed\""),
+            "{out}{err}"
+        );
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", p)).is_ok(),
+            "listener is bound"
+        );
+        let (ok, out2, _) = run(&["proxy", "add", "w1", "-L", &spec]);
+        assert!(
+            ok && out2.contains("\"id\": 1"),
+            "same spec answers the standing row: {out2}"
+        );
+        let other = format!("{p}:localhost:9090");
+        let (ok, _, err) = run(&["proxy", "add", "w1", "-L", &other]);
+        assert!(
+            !ok && err.contains("409") && err.contains("already exists"),
+            "{err}"
+        );
+        let (ok, out, _) = run(&["proxy", "add", "w1", "-R", "9200:localhost:9200"]);
+        assert!(
+            ok && out.contains("\"status\": \"stopped\""),
+            "no tap in the fake setup: {out}"
+        );
+        let (_, out, _) = run(&["proxy", "ls"]);
+        assert!(
+            out.contains("\"direction\": \"remote\"") && out.contains("\"direction\": \"forward\""),
+            "{out}"
+        );
+        let (ok, _, err) = run(&["proxy", "add", "w1", "-R", "bad"]);
+        assert!(!ok && err.contains("bad spec"), "{err}");
+        let (ok, out, _) = run(&["proxy", "rm", "w1", "1"]);
+        assert!(ok && out.contains("\"removed\": true"), "{out}");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", p)).is_err(),
+            "listener closed on removal"
+        );
+    }
     let (ok, _, err) = run(&["forward", "nope", "22"]);
     assert!(!ok && err.contains("4404"), "{err}");
     let (ok, _, err) = run(&["forward", "w1", "22"]);
@@ -203,9 +249,16 @@ fn unix_socket_lifecycle() {
             "workspace.created",
             "status:starting",
             "status:running",
+            "proxy.failed",
+            "proxy.created",
+            "proxy.created",
+            "proxy.removed",
             "status:stopping",
+            "proxy.closed",
             "status:stopped",
+            "proxy.closed",
             "status:created",
+            "proxy.closed",
             "workspace.removed"
         ],
         "{frames}"

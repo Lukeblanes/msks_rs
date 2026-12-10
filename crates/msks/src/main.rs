@@ -21,6 +21,52 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ProxyCmd {
+    /// Add a proxy: `-L [bind:]port:host:hostport` (daemon port into the
+    /// guest) or `-R port:host:hostport` (guest-side gateway port to a
+    /// daemon-side target).
+    Add {
+        workspace: String,
+        #[arg(short = 'L', conflicts_with = "remote")]
+        local: Option<String>,
+        #[arg(short = 'R', id = "remote")]
+        remote: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List proxies (of one workspace, or all).
+    Ls { workspace: Option<String> },
+    /// Remove a proxy by its id.
+    Rm { workspace: String, id: i64 },
+}
+
+/// ssh's spec grammar. Returns the request body.
+fn proxy_spec(direction: &str, spec: &str, label: Option<String>) -> Result<Value> {
+    let p: Vec<&str> = spec.split(':').collect();
+    let port = |s: &str| -> Result<u16> {
+        s.parse()
+            .map_err(|_| anyhow::anyhow!("bad port {s:?} in {spec:?}"))
+    };
+    let (bind, lp, th, tp) = match (direction, p.as_slice()) {
+        ("forward", [l, h, t]) => (None, port(l)?, *h, port(t)?),
+        ("forward", [b, l, h, t]) => (Some(*b), port(l)?, *h, port(t)?),
+        ("remote", [l, h, t]) => (None, port(l)?, *h, port(t)?),
+        _ => bail!(
+            "bad spec {spec:?}: expected {}",
+            if direction == "forward" {
+                "[bind:]port:host:hostport"
+            } else {
+                "port:host:hostport"
+            }
+        ),
+    };
+    Ok(json!({
+        "direction": direction, "listen_host": bind, "listen_port": lp,
+        "target_host": th, "target_port": tp, "label": label,
+    }))
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Daemon health.
     Health,
@@ -37,6 +83,9 @@ enum Cmd {
     Console {
         workspace: String,
     },
+    /// Persistent proxies owned by the daemon.
+    #[command(subcommand)]
+    Proxy(ProxyCmd),
     /// Stream the daemon's event frames, one JSON line each.
     Events {
         /// Stop after this many frames.
@@ -278,6 +327,38 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let c = Client::from_env()?;
     let ws = |w: &str, tail: &str| format!("/api/v1/workspaces/{w}{tail}");
+    if let Cmd::Proxy(pc) = cli.cmd {
+        let out = match pc {
+            ProxyCmd::Add {
+                workspace,
+                local,
+                remote,
+                label,
+            } => {
+                let body = match (local, remote) {
+                    (Some(s), None) => proxy_spec("forward", &s, label)?,
+                    (None, Some(s)) => proxy_spec("remote", &s, label)?,
+                    _ => bail!("give exactly one of -L or -R"),
+                };
+                call(&c, Method::POST, &ws(&workspace, "/proxies"), Some(body)).await?
+            }
+            ProxyCmd::Ls { workspace } => match workspace {
+                Some(w) => call(&c, Method::GET, &ws(&w, "/proxies"), None).await?,
+                None => call(&c, Method::GET, "/api/v1/proxies", None).await?,
+            },
+            ProxyCmd::Rm { workspace, id } => {
+                call(
+                    &c,
+                    Method::DELETE,
+                    &ws(&workspace, &format!("/proxies/{id}")),
+                    None,
+                )
+                .await?
+            }
+        };
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
@@ -294,7 +375,9 @@ async fn run(cli: Cli) -> Result<()> {
         return forward::run(c, path, listen.clone()).await;
     }
     let out = match cli.cmd {
-        Cmd::Events { .. } | Cmd::Forward { .. } | Cmd::Console { .. } => unreachable!(),
+        Cmd::Events { .. } | Cmd::Proxy(_) | Cmd::Forward { .. } | Cmd::Console { .. } => {
+            unreachable!()
+        }
         Cmd::Health => call(&c, Method::GET, "/api/v1/health", None).await?,
         Cmd::Create {
             name,
