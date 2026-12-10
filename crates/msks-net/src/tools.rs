@@ -130,6 +130,19 @@ pub async fn nft_delete_table(net: &NetSettings, table: &str, what: &str) -> Res
     .await
 }
 
+/// Swap a live table in one nft transaction (no gap without enforcement):
+/// declare it, delete it, add the new text, all in one file.
+pub async fn nft_replace(
+    net: &NetSettings,
+    dir: &Path,
+    table: &str,
+    text: &str,
+    what: &str,
+) -> Result<()> {
+    let batch = format!("table inet {table}\ndelete table inet {table}\n{text}");
+    nft_apply(net, dir, &batch, what).await
+}
+
 /// Install a table, replacing any previous one of the same name.
 pub async fn nft_install(
     net: &NetSettings,

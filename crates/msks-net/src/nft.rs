@@ -37,8 +37,18 @@ pub fn vm_ruleset(
     guest_ip: &str,
     tap_ip: &str,
     uplink: &str,
+    remote_ports: &[u16],
 ) -> String {
     let table = table_name(workspace_id);
+    // A remote proxy's port is admitted only from this guest to this tap.
+    let admit: String = remote_ports
+        .iter()
+        .map(|p| {
+            format!(
+                "\x20   iifname \"{tap}\" ip saddr {guest_ip} ip daddr {tap_ip} tcp dport {p} accept\n"
+            )
+        })
+        .collect();
     let lockout = dns_lockout_rules(tap);
     format!(
         "table inet {table} {{\n\
@@ -54,6 +64,7 @@ pub fn vm_ruleset(
          \x20   type filter hook input priority filter; policy accept;\n\
          \x20   iifname \"{tap}\" udp dport 67 accept\n\
          \x20   iifname \"{tap}\" ip saddr {guest_ip} ip daddr {tap_ip} udp dport 53 accept\n\
+         {admit}\
          \x20   iifname \"{tap}\" ip saddr {guest_ip} ct state established,related accept\n\
          \x20   iifname \"{tap}\" drop\n\
          \x20 }}\n\
@@ -74,7 +85,8 @@ mod tests {
 
     #[test]
     fn vm_table_shape() {
-        let t = vm_ruleset("abc", "msks-x", "10.0.0.1", "10.0.0.2", "eth0");
+        let t = vm_ruleset("abc", "msks-x", "10.0.0.1", "10.0.0.2", "eth0", &[9200]);
+        assert!(t.contains("ip daddr 10.0.0.2 tcp dport 9200 accept"));
         assert!(t.starts_with("table inet msks-e-ba7816bf8f {\n"));
         let egress = t.find("chain egress").unwrap();
         let ingress = t.find("chain ingress").unwrap();

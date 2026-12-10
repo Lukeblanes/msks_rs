@@ -32,6 +32,8 @@ struct Live {
     tasks: Vec<JoinHandle<()>>,
     /// Cancelled on detach: live forwards end with the tap.
     forwards: tokio_util::sync::CancellationToken,
+    /// Remote-proxy ports admitted on the tap's ingress chain.
+    remote_ports: Vec<u16>,
 }
 
 pub struct NetManager {
@@ -129,6 +131,7 @@ impl NetManager {
                     id.to_string(),
                     Live {
                         forwards: Default::default(),
+                        remote_ports: Vec::new(),
                         net,
                         att: att.clone(),
                         tasks,
@@ -157,6 +160,7 @@ impl NetManager {
             &att.guest_ip.to_string(),
             &att.tap_ip.to_string(),
             &s.uplink,
+            &[],
         );
         tools::nft_install(
             s,
@@ -257,6 +261,38 @@ impl NetManager {
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
+    }
+
+    /// Swap the tap's admission for exactly `ports` (live remote proxies),
+    /// in one nft transaction.
+    pub async fn set_remote_ports(&self, id: &str, ports: &[u16]) -> Result<()> {
+        let att = {
+            let live = self.live.lock().unwrap();
+            match live.get(id) {
+                Some(l) => l.att.clone(),
+                None => return Ok(()),
+            }
+        };
+        let text = nft::vm_ruleset(
+            id,
+            &att.tap,
+            &att.guest_ip.to_string(),
+            &att.tap_ip.to_string(),
+            &self.settings.uplink,
+            ports,
+        );
+        tools::nft_replace(
+            &self.settings,
+            &self.state_dir,
+            &alloc::table_name(id),
+            &text,
+            &format!("nft admission for {id}"),
+        )
+        .await?;
+        if let Some(l) = self.live.lock().unwrap().get_mut(id) {
+            l.remote_ports = ports.to_vec();
+        }
+        Ok(())
     }
 
     pub fn attachment(&self, id: &str) -> Option<Attachment> {
