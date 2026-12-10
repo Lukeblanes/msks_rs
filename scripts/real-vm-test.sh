@@ -124,10 +124,14 @@ chmod 755 "$ROOT/usr/share/udhcpc/msks.script"
 cat > "$ROOT/selftest.sh" <<EOF
 #!/bin/sh
 for d in /dev/vd?; do
-  if mount -t iso9660 -o ro \$d /mnt 2>/dev/null; then
-    echo "SEED-MOUNT \$d"; ls /mnt | sed 's/^/SEED-FILE /'
-    sed 's/^/SEED-USER-DATA | /' /mnt/user-data
-    umount /mnt; break
+  # The test kernel has no iso9660: read the seed disk raw (ISO9660 keeps file
+  # contents unencoded, so strings finds the volume label and the script).
+  dd if=\$d bs=64k count=16 2>/dev/null | strings > /tmp/seed.txt
+  if grep -qi 'cidata' /tmp/seed.txt; then
+    echo "SEED-MOUNT \$d"
+    grep -qi 'user-data' /tmp/seed.txt && echo "SEED-FILE user-data"
+    grep -E '^#!/bin/sh|^key=' /tmp/seed.txt | sed 's/^/SEED-USER-DATA | /'
+    break
   fi
 done
 ip link set eth0 up 2>&1 | sed 's/^/NET-LINK /'
