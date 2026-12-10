@@ -217,6 +217,8 @@ Queda fuera, asignado: URL como origen de imagen y zstd (fase 9); tests de xz/bz
 - Comprobación: el guest hace `curl` al exterior; otro workspace no es alcanzable;
   el guest no ve los puertos del host.
 
+**Estado fase 4 (modo `allow`, hecho; sin probar en KVM real):** `msks-net` con cálculo de direcciones (mismas derivaciones que el original), generación de nft (tabla base + tabla por VM, bloqueo de 53/853), `ip`/`nft` por proceso, servidor DHCP, códec y reenviador DNS (`host.msks`, `secretprobe.msks`) y `NetManager` (attach/detach), cableado en el driver (NIC con tap y MAC deterministas) y `MSKSD_EGRESS_*` en `NetSettings`. Probado: unit tests de todo, DHCP/DNS sobre sockets reales en loopback, `NetManager` con `ip`/`nft` falsos (incluye el rollback). No probado: tap/nft/bind de 67 y 53 reales (necesitan root; los cubre `scripts/real-vm-test.sh` dentro del contenedor, que ahora comprueba además la semilla cidata). «Otro workspace inalcanzable» lo da la regla `oifname tap drop` pero aún no hay test con dos VMs. Diferido: consentimiento (NFQUEUE, sets), interceptor y proxies en la tabla (fases 6-8); lectura de `/etc/resolv.conf` con stub `127.0.0.53` fuera del contenedor sin verificar.
+
 ### Fase 5: shares, proxies y acceso
 - virtiofsd por share con la traducción de uid/gid; helper `virtiofsd-as`.
 - Proxies persistentes (-L / -R) y `msks forward`, `ssh`, `rsync`.

@@ -9,8 +9,13 @@
 #
 # The host is not modified beyond a cache directory (default
 # <repo>/.cache/real-vm, override with REAL_VM_CACHE). The container needs
-# only /dev/kvm: no network devices, no privileges, no host network changes.
-# Network, shares and later phases are not exercised yet (not implemented).
+# /dev/kvm, /dev/net/tun and NET_ADMIN. All network work (taps, nftables,
+# DHCP, DNS) happens inside the container's own network namespace, so the
+# host's interfaces, routes and firewall are never touched.
+# Checks: boot, power-button stop, restart/reset/delete, the cidata seed disk
+# mounted and printed by the guest, and guest networking (DHCP lease, DNS,
+# egress, host.msks, host port blocked, outside DNS blocked).
+# Shares and later phases are not exercised yet (not implemented).
 #
 # Original msks (https://github.com/mcdonc/msks, MIT, Chris McDonough) is the
 # behavioural reference; nothing here is copied from it.
@@ -37,7 +42,9 @@ if [ "${1:-}" != "--inner" ]; then
   [ -c /dev/kvm ] || { echo "FAIL: /dev/kvm not found on this host" >&2; exit 2; }
   command -v docker >/dev/null || { echo "FAIL: docker not found" >&2; exit 2; }
   mkdir -p "$cache"
-  exec docker run --rm --device /dev/kvm \
+  [ -c /dev/net/tun ] || { echo "FAIL: /dev/net/tun not found on this host" >&2; exit 2; }
+  exec docker run --rm --device /dev/kvm --device /dev/net/tun \
+    --cap-add NET_ADMIN --cap-add NET_RAW --sysctl net.ipv4.ip_forward=1 \
     -v "$repo":/src:ro -v "$cache":/cache \
     -e RUSTUP_TOOLCHAIN=stable \
     "$RUST_IMAGE" bash /src/scripts/real-vm-test.sh --inner
@@ -69,7 +76,7 @@ fetch() { # url sha256 dest
 
 step "tools"
 apt-get update -qq >/dev/null
-apt-get install -y -qq --no-install-recommends socat qemu-utils e2fsprogs curl ca-certificates >/dev/null
+apt-get install -y -qq --no-install-recommends socat qemu-utils e2fsprogs genisoimage iproute2 nftables curl ca-certificates >/dev/null
 
 step "downloads (pinned, sha256-verified)"
 mkdir -p /cache/dl
@@ -92,6 +99,7 @@ cat > "$ROOT/etc/inittab" <<'EOF'
 ::sysinit:/bin/mount -t sysfs sys /sys
 ::sysinit:/bin/mount -t devtmpfs dev /dev
 ::sysinit:/bin/echo MSKS-GUEST-UP
+::sysinit:/bin/sh /selftest.sh
 ::respawn:/sbin/acpid -f
 ttyS0::respawn:/bin/sh
 ::ctrlaltdel:/sbin/poweroff
@@ -99,13 +107,49 @@ EOF
 mkdir -p "$ROOT/etc/acpi"
 printf '#!/bin/sh\n/sbin/poweroff\n' > "$ROOT/etc/acpi/power.sh"; chmod 755 "$ROOT/etc/acpi/power.sh"
 echo 'button/power power.sh' > "$ROOT/etc/acpid.conf"
+# Guest self-test: prints marker lines on the serial console.
+HOSTIP=$(hostname -i | awk '{print $1}')
+mkdir -p "$ROOT/usr/share/udhcpc" "$ROOT/mnt"
+cat > "$ROOT/usr/share/udhcpc/msks.script" <<'EOF'
+#!/bin/sh
+case "$1" in bound|renew)
+  ip addr flush dev "$interface"
+  ip addr add "$ip/$mask" dev "$interface"
+  ip route add default via "$router" dev "$interface"
+  echo "nameserver $dns" > /etc/resolv.conf
+  echo "NET-LEASE ip=$ip mask=$mask router=$router dns=$dns" ;;
+esac
+EOF
+chmod 755 "$ROOT/usr/share/udhcpc/msks.script"
+cat > "$ROOT/selftest.sh" <<EOF
+#!/bin/sh
+for d in /dev/vd?; do
+  if mount -t iso9660 -o ro \$d /mnt 2>/dev/null; then
+    echo "SEED-MOUNT \$d"; ls /mnt | sed 's/^/SEED-FILE /'
+    sed 's/^/SEED-USER-DATA | /' /mnt/user-data
+    umount /mnt; break
+  fi
+done
+ip link set eth0 up 2>&1 | sed 's/^/NET-LINK /'
+udhcpc -i eth0 -n -q -s /usr/share/udhcpc/msks.script || echo NET-LEASE-FAILED
+GW=\$(ip route | awk '/default/ {print \$3}')
+nslookup host.msks | grep -q "Address.*\$GW" && echo "NET-HOSTMSKS-OK \$GW" || echo NET-HOSTMSKS-FAILED
+nslookup example.com >/dev/null 2>&1 && echo NET-DNS-OK || echo NET-DNS-FAILED
+wget -T 10 -q -O /dev/null http://example.com && echo NET-EGRESS-OK || echo NET-EGRESS-FAILED
+wget -T 5 -q -O /dev/null http://$HOSTIP:8099/ && echo NET-HOSTPORT-REACHABLE || echo NET-HOSTPORT-BLOCKED
+nslookup example.com 1.1.1.1 >/dev/null 2>&1 && echo NET-OUTSIDE-DNS-REACHABLE || echo NET-OUTSIDE-DNS-BLOCKED
+echo NET-DONE
+EOF
+chmod 755 "$ROOT/selftest.sh"
+# A listener on the container's own address: the guest must not reach it.
+socat TCP-LISTEN:8099,fork,reuseaddr SYSTEM:'echo HTTP/1.0 200 OK; echo; echo hostport' >/dev/null 2>&1 &
 truncate -s 256M "$WORK/rootfs.img"
 mkfs.ext4 -q -F -d "$ROOT" "$WORK/rootfs.img"
 
 step "start msksd (unix socket only)"
 MSKSD_STATE_DIR=$STATE MSKSD_SOCKET=$SOCK MSKSD_HOST= \
 MSKSD_CLOUD_HYPERVISOR=/usr/local/bin/cloud-hypervisor \
-MSKSD_SHUTDOWN_TIMEOUT_S=60 \
+MSKSD_SHUTDOWN_TIMEOUT_S=60 MSKSD_EGRESS_ENABLED=true MSKSD_EGRESS_UPLINK=eth0 \
   "$BIN/msksd" serve >"$WORK/msksd.log" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
@@ -115,7 +159,8 @@ msks() { "$BIN/msks" "$@"; }
 msks health | grep -q '"status": "ok"' || fail "health"
 
 step "create and start a real VM"
-msks create real1 --kernel /cache/dl/vmlinux --rootfs "$WORK/rootfs.img" --cpus 1 --mem-mib 256 \
+SSHKEY='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMsksRealVmTestKeyNotARealKey0000000000 msks-test'
+msks create real1 --ssh-key "$SSHKEY" --kernel /cache/dl/vmlinux --rootfs "$WORK/rootfs.img" --cpus 1 --mem-mib 256 \
   | grep -q '"status": "created"' || fail "create"
 # The serial console socket only carries output while someone is connected:
 # attach as soon as it appears.
@@ -128,6 +173,22 @@ grep -q 'Linux version' "$WORK/console.log" && echo "ok: kernel booted ($(grep -
 grep -q MSKS-GUEST-UP "$WORK/console.log" || fail "guest userspace did not come up within 60 s"
 echo "ok: guest userspace is up (MSKS-GUEST-UP on the serial console)"
 msks ls | grep -q running || fail "ls does not show running"
+
+step "guest self-test (cidata seed and networking, read from the serial console)"
+for _ in $(seq 1 90); do grep -q NET-DONE "$WORK/console.log" && break; sleep 1; done
+echo "---- guest report"; grep -E '^(SEED|NET)-' "$WORK/console.log" || true; echo "----"
+grep -q '^SEED-MOUNT' "$WORK/console.log" || fail "guest could not mount the cidata disk (kernel without iso9660?)"
+grep -q 'SEED-FILE user-data' "$WORK/console.log" || fail "seed has no user-data"
+grep -q '^SEED-USER-DATA | #!/bin/sh' "$WORK/console.log" || fail "seed user-data is not the msks seed script"
+grep -q 'SEED-USER-DATA | key=.ssh-ed25519 .*msks-test' "$WORK/console.log" || fail "the ssh key is not in the seed"
+echo "ok: guest mounted the cidata disk and printed its user-data"
+grep -q '^NET-LEASE ' "$WORK/console.log" || fail "no DHCP lease"
+grep -q '^NET-HOSTMSKS-OK' "$WORK/console.log" || fail "host.msks did not resolve to the gateway"
+grep -q '^NET-DNS-OK' "$WORK/console.log" || fail "DNS through the tap resolver failed"
+grep -q '^NET-EGRESS-OK' "$WORK/console.log" || fail "guest has no egress"
+grep -q '^NET-HOSTPORT-BLOCKED' "$WORK/console.log" || fail "guest reached a port on the host"
+grep -q '^NET-OUTSIDE-DNS-BLOCKED' "$WORK/console.log" || fail "guest reached an outside resolver"
+echo "ok: DHCP lease, host.msks, DNS, egress; host port and outside DNS blocked"
 
 step "graceful stop (ACPI power button -> guest acpid -> poweroff)"
 msks stop real1 | grep -q stopped || fail "stop did not report stopped"
