@@ -2,6 +2,7 @@
 //! Original © Chris McDonough, MIT.
 
 mod client;
+mod egress;
 mod forward;
 mod ssh;
 
@@ -117,6 +118,9 @@ enum Cmd {
     /// Persistent proxies owned by the daemon.
     #[command(subcommand)]
     Proxy(ProxyCmd),
+    /// Egress consent: rules, posture, request trail, decider.
+    #[command(subcommand)]
+    Egress(egress::EgressCmd),
     /// Stream the daemon's event frames, one JSON line each.
     Events {
         /// Stop after this many frames.
@@ -435,6 +439,9 @@ async fn run(cli: Cli) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
+    if let Cmd::Egress(ec) = cli.cmd {
+        return egress::run(&c, ec).await;
+    }
     if let Cmd::Events { count } = cli.cmd {
         return events(&c, count).await;
     }
@@ -476,6 +483,7 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let out = match cli.cmd {
         Cmd::Events { .. }
+        | Cmd::Egress(_)
         | Cmd::Proxy(_)
         | Cmd::Forward { .. }
         | Cmd::Ssh { .. }

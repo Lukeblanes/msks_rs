@@ -742,3 +742,74 @@ fn host_mounts_lifecycle() {
     let (ok, _, _) = run(&["stop", "w1"]);
     assert!(ok);
 }
+
+#[test]
+fn egress_posture_surface() {
+    let d = start();
+    let dir = d.dir.path();
+    let url = format!("unix://{}", dir.join("s.sock").display());
+    let base = dir.join("b.img");
+    Command::new("qemu-img")
+        .args(["create", "-f", "qcow2"])
+        .arg(&base)
+        .arg("8M")
+        .output()
+        .unwrap();
+    std::fs::write(dir.join("vmlinux"), b"k").unwrap();
+    let run = |a: &[&str]| msks(&url, None, None, a);
+    let (ok, _, err) = run(&[
+        "create",
+        "w1",
+        "--kernel",
+        dir.join("vmlinux").to_str().unwrap(),
+        "--rootfs",
+        base.to_str().unwrap(),
+    ]);
+    assert!(ok, "{err}");
+
+    let (ok, out, _) = run(&["egress", "show", "w1"]);
+    assert!(ok && out.contains("\"mode\": \"allow\""), "{out}");
+    // Static with nothing allowed is refused unless confirmed.
+    let (ok, _, err) = run(&["egress", "mode", "w1", "static"]);
+    assert!(!ok && err.contains("nothing effectively allowed"), "{err}");
+    let (ok, _, err) = run(&["egress", "mode", "w1", "bogus"]);
+    assert!(!ok && err.contains("egress_mode must be one of"), "{err}");
+    let (ok, _, err) = run(&["egress", "mode", "w1", "static", "--allow", "bad host"]);
+    assert!(!ok, "{err}");
+    let (ok, out, err) = run(&[
+        "egress",
+        "mode",
+        "w1",
+        "static",
+        "--allow",
+        "example.com:443",
+    ]);
+    assert!(ok, "{err}");
+    assert!(
+        out.contains("\"mode\": \"static\"") && out.contains("example.com:443"),
+        "{out}"
+    );
+    assert!(out.contains("\"applied\": false"), "{out}");
+    // The list survives a mode change that omits it.
+    let (ok, out, _) = run(&["egress", "mode", "w1", "interactive"]);
+    assert!(ok && out.contains("example.com:443"), "{out}");
+    let (ok, out, _) = run(&["egress", "ls", "w1"]);
+    assert!(ok && out.trim() == "[]", "{out}");
+    let (ok, _, err) = run(&["egress", "ls", "w1", "--decision", "nope"]);
+    assert!(!ok && err.contains("decision must be one of"), "{err}");
+    let (ok, _, err) = run(&["egress", "decide", "w1", "nosuchid", "allow"]);
+    assert!(!ok && err.contains("no consent request"), "{err}");
+    let (ok, _, err) = run(&["egress", "decide", "w1", "nosuchid", "maybe"]);
+    assert!(
+        !ok && err.contains("decision must be allow or deny"),
+        "{err}"
+    );
+    let (ok, _, err) = run(&["egress", "revoke", "w1", "nosuchid"]);
+    assert!(!ok && err.contains("no consent request"), "{err}");
+    // A decider for an unknown workspace is turned away.
+    let (ok, _, err) = run(&["egress", "watch", "nope", "--auto", "deny"]);
+    assert!(!ok && err.contains("unknown workspace"), "{err}");
+    // Switching back and clearing the list.
+    let (ok, out, _) = run(&["egress", "mode", "w1", "allow", "--clear-allow"]);
+    assert!(ok && out.contains("\"allow_list\": []"), "{out}");
+}
